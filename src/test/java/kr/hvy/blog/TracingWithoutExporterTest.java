@@ -36,13 +36,18 @@ class TracingWithoutExporterTest extends AbstractTestContainers {
   void tracerProducesTraceId() {
     assertThat(tracer).isNotNull();
 
+    long before = System.currentTimeMillis() / 1000;
     Span span = tracer.nextSpan().name("test").start();
+    long after = System.currentTimeMillis() / 1000;
     try (Tracer.SpanInScope ignored = tracer.withSpan(span)) {
       String traceId = span.context().traceId();
 
       // 32자리 16진수 — 샘플링되지 않아도(test 프로필은 probability 0.0) traceId 는 유효해야 한다.
       assertThat(traceId).isNotBlank().hasSize(32).matches("[0-9a-f]+");
       assertThat(traceId).isNotEqualTo("00000000000000000000000000000000");
+
+      // hvy-common TracingIdConfigurer 가 컴포넌트 스캔으로 적용되어 앞 8자리가 생성 시각(epoch 초)이어야 한다.
+      assertThat(Long.parseLong(traceId.substring(0, 8), 16)).isBetween(before, after);
 
       // 로그 MDC 로 나가는 경로도 같은 값이어야 한다 — 이게 달라지면 로그 상관관계가 깨진다.
       assertThat(tracer.currentSpan()).isNotNull();

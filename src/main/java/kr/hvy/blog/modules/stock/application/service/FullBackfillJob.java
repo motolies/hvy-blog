@@ -22,6 +22,7 @@ import org.springframework.stereotype.Component;
  * (체크포인트가 있어 재트리거로 이어받는다), 상위 run 을 취소하면 진행 중인 하위 잡이 종목 경계에서 멈춘 뒤 나머지를 건너뛴다.
  * 호출 수를 공유하는 KIS 한도 때문에 병렬 이득이 없어 순차가 맞다. 전 종목 기준 4~5시간을 예상한다.
  * 오케스트레이터 ↔ 잡 목록의 순환 참조는 ObjectProvider 로 끊는다.
+ * FINANCIAL_BACKFILL 은 KIS 재무분석 API 종료(2026-11-11)로 ORDER 에서 뺐다({@link StockCollectOrchestrator#RETIRED}).
  */
 @Slf4j
 @Component
@@ -32,7 +33,7 @@ public class FullBackfillJob implements CollectJob {
       CollectJobType.STOCK_INFO, CollectJobType.CORP_ACTION, CollectJobType.ADJUST_FACTOR,
       CollectJobType.INVESTOR_BACKFILL, CollectJobType.VALUATION, CollectJobType.MARKET_STAT,
       CollectJobType.MARKET_INVESTOR_BACKFILL, CollectJobType.ETF_NAV_BACKFILL,
-      CollectJobType.FINANCIAL_BACKFILL, CollectJobType.OVERSEAS_BACKFILL,
+      CollectJobType.OVERSEAS_BACKFILL,
       CollectJobType.DERIVED_REFRESH, CollectJobType.VALIDATE);
 
   private final ObjectProvider<StockCollectOrchestrator> orchestratorProvider;

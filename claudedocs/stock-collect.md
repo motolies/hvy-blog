@@ -68,7 +68,7 @@ curl -X POST $B/VALUATION                                # 오늘 스냅샷(시�
 curl -X POST $B/MARKET_STAT                              # 공매도·신용·프로그램 최근 window-days
 curl -X POST $B/MARKET_INVESTOR_BACKFILL                 # 시장별(KOSPI·KOSDAQ) 투자자 15주체 2015~ (202, 영업일 역순. 호출당 ≈300일 응답이라 시장당 ≈10호출). 단위 정규화(§14) 재수집은 -d '{"resetCheckpoint":true}'
 curl -X POST $B/ETF_NAV_BACKFILL                         # 활성 ETF(EF) NAV·괴리율 2015~ (202, ≈1,000종목 × 29윈도우 ≈ 30분)
-curl -X POST $B/FINANCIAL_BACKFILL                       # 종목당 12호출(6종 × 연/분기), 전 종목 ≈36분
+# FINANCIAL_BACKFILL — 2026-11-11 16:00 KIS 재무분석 API 7종 종료로 실행 불가(400, run 미생성). BACKFILL_ALL 에서 제외, WEEKLY 는 FINANCIAL 단계를 SKIPPED 로 기록. tb_stock_financial 은 2026-11-07 수집분에서 정지(대체 원천 미정)
 curl -X POST $B/OVERSEAS_BACKFILL                        # kis.overseas.symbols
 curl -X POST $B/DERIVED_REFRESH -H "$H" -d '{"force":true}'   # 파생 4개 갱신. force = 지표 테이블 전체 재계산(≈22분, BACKFILL_ALL 도 이걸 넘김). 본문 없음 = 최근 140일 증분(DAILY 와 동일), {"startDate":…} = 그 날짜부터
 curl -X POST $B/VALIDATE                                 # 정합성 점검

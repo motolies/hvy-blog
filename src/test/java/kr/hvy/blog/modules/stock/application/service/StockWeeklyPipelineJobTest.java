@@ -20,21 +20,21 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 /**
- * WEEKLY 4단계와 상폐 보강 단계: 기업행사−마스터 차집합을 STOCK_INFO 로 조회하고, 실패해도 다음 단계를 막지 않는다.
+ * WEEKLY 단계와 상폐 보강 단계: 기업행사−마스터 차집합을 STOCK_INFO 로 조회하고, 실패해도 다음 단계를 막지 않는다.
+ * FINANCIAL 은 KIS 재무분석 API 종료(2026-11-11)로 호출 없이 SKIPPED 로만 남는다.
  */
 class StockWeeklyPipelineJobTest {
 
   private final TargetResolver targetResolver = mock(TargetResolver.class);
   private final CorporateActionCollectService corpAction = mock(CorporateActionCollectService.class);
   private final AdjustFactorService adjustFactor = mock(AdjustFactorService.class);
-  private final StockFinancialCollectService financial = mock(StockFinancialCollectService.class);
   private final StockInfoCollectService stockInfo = mock(StockInfoCollectService.class);
   private final DerivedMetricRefreshService derived = mock(DerivedMetricRefreshService.class);
   private final CollectRunService runService = mock(CollectRunService.class);
-  private final StockWeeklyPipelineJob job = new StockWeeklyPipelineJob(targetResolver, corpAction, adjustFactor, financial, stockInfo, derived);
+  private final StockWeeklyPipelineJob job = new StockWeeklyPipelineJob(targetResolver, corpAction, adjustFactor, stockInfo, derived);
 
   @Test
-  @DisplayName("CORP_ACTION → STOCK_INFO → ADJUST_FACTOR → FINANCIAL → DERIVED_FULL 순서로 돌고, 후보가 있으면 STOCK_INFO 를 그 목록으로 호출한다")
+  @DisplayName("CORP_ACTION → STOCK_INFO → ADJUST_FACTOR → FINANCIAL(건너뜀) → DERIVED_FULL 순서로 돌고, 후보가 있으면 STOCK_INFO 를 그 목록으로 호출한다")
   @SuppressWarnings("unchecked")
   void runsFourStepsAndEnrichesDelisted() {
     when(targetResolver.activeTickers()).thenReturn(List.of("005930"));
@@ -47,9 +47,12 @@ class StockWeeklyPipelineJobTest {
 
     List<Map<String, Object>> steps = (List<Map<String, Object>>) exec.metadataSnapshot().get("steps");
     assertThat(steps).extracting(s -> s.get("step")).containsExactly("CORP_ACTION", "STOCK_INFO", "ADJUST_FACTOR", "FINANCIAL", "DERIVED_FULL");
-    assertThat(steps).allSatisfy(s -> assertThat(s.get("status")).isEqualTo("OK"));
+    assertThat(steps).extracting(s -> s.get("status")).containsExactly("OK", "OK", "OK", "SKIPPED", "OK");
+    assertThat(steps.get(3)).containsEntry("reason", StockWeeklyPipelineJob.FINANCIAL_SKIP_REASON);
+    // 건너뛴 단계는 알림 판정 대상(StepResult)에 들어가지 않아 결손으로 세지 않는다
+    assertThat(exec.steps()).extracting(CollectExecution.StepResult::name).doesNotContain("FINANCIAL");
+    assertThat(exec.failureCount()).isZero();
     assertThat(exec.metadataSnapshot()).containsEntry("stockInfoCandidates", 2).containsEntry("stockInfoApplied", 1);
-    verify(financial).collectAll(eq(exec), eq(List.of("005930")));
     verify(derived).refreshAllFull(exec);
   }
 
@@ -66,7 +69,7 @@ class StockWeeklyPipelineJobTest {
   }
 
   @Test
-  @DisplayName("STOCK_INFO 단계가 실패해도 ADJUST_FACTOR·FINANCIAL 은 실행된다")
+  @DisplayName("STOCK_INFO 단계가 실패해도 ADJUST_FACTOR·DERIVED_FULL 은 실행된다")
   @SuppressWarnings("unchecked")
   void stockInfoFailureDoesNotBlockLaterSteps() {
     when(corpAction.tickersMissingFromMaster()).thenReturn(List.of("003410"));
@@ -79,7 +82,7 @@ class StockWeeklyPipelineJobTest {
     assertThat(steps.get(1).get("status")).isEqualTo("FAILED");
     assertThat(steps.get(2).get("status")).isEqualTo("OK");
     verify(adjustFactor).execute(exec);
-    verify(financial).collectAll(eq(exec), anyList());
+    verify(derived).refreshAllFull(exec);
     assertThat(exec.failureCount()).isEqualTo(1);
     assertThat(exec.steps()).filteredOn(CollectExecution.StepResult::failed)
         .extracting(CollectExecution.StepResult::name).containsExactly("STOCK_INFO");

@@ -27,6 +27,13 @@ import org.springframework.stereotype.Service;
 @Service
 public class StockCollectOrchestrator {
 
+  /**
+   * 원천이 사라져 더는 실행할 수 없는 잡과 그 사유. 잡 빈은 등록돼 있어도 run 을 만들지 않고 400 으로 거부한다.
+   * KIS 재무분석 API 7종은 2026-11-11 16:00 서비스 종료 — 호출하면 전 종목이 OPSQ0001 로 떨어진다(대체 원천 도입 전까지 유지).
+   */
+  static final Map<CollectJobType, String> RETIRED = Map.of(
+      CollectJobType.FINANCIAL_BACKFILL, "KIS 재무분석 API 가 2026-11-11 종료되어 재무제표 수집을 실행할 수 없습니다");
+
   private final Map<CollectJobType, CollectJob> jobs = new EnumMap<>(CollectJobType.class);
   private final CollectRunService runService;
   private final CollectNotifier notifier;
@@ -65,7 +72,7 @@ public class StockCollectOrchestrator {
    * 상위 run 아래에서 하위 잡을 실행한다(BACKFILL_ALL). 상위가 취소되면 하위도 종목 경계에서 멈춘다.
    * 하위는 항상 호출 스레드에서 동기 실행된다.
    * <p>
-   * run 생성 전 거부(잡 미등록·키 누락·검증 실패·이미 실행 중·DB 오류)는 예외로 돌려주되, 최상위 스케줄 트리거만은 던지기 전에 Slack 으로 알린다.
+   * run 생성 전 거부(잡 미등록·종료된 잡·키 누락·검증 실패·이미 실행 중·DB 오류)는 예외로 돌려주되, 최상위 스케줄 트리거만은 던지기 전에 Slack 으로 알린다.
    * API 트리거는 400/409 응답으로 사용자가 즉시 보고, BACKFILL_ALL 의 하위 run(SCHEDULER + parentRunId)은 FullBackfillJob 이 거부를 단계 실패로
    * 기록해 상위 run 의 비율 알림이 나가므로 제외한다. 스케줄러 쪽은 AbstractScheduler 가 예외를 로그로만 삼킨다(2026-09-13).
    */
@@ -78,6 +85,10 @@ public class StockCollectOrchestrator {
       job = jobs.get(jobType);
       if (job == null) {
         throw new CollectRequestException("실행 가능한 잡이 아닙니다: " + jobType);
+      }
+      String retiredReason = RETIRED.get(jobType);
+      if (retiredReason != null) {
+        throw new CollectRequestException(retiredReason);
       }
       if (!properties.isConfigured()) {
         throw new CollectRequestException("KIS 앱키가 설정되지 않았습니다 (KIS_APP_KEY/KIS_APP_SECRET)");

@@ -161,6 +161,19 @@ class StockCollectOrchestratorTest {
   }
 
   @Test
+  @DisplayName("종료된 잡(FINANCIAL_BACKFILL)은 빈이 등록돼 있어도 본문을 부르지 않고 run 없이 사유와 함께 거부한다")
+  void rejectsRetiredJob() {
+    java.util.concurrent.atomic.AtomicBoolean executed = new java.util.concurrent.atomic.AtomicBoolean();
+    CollectJob job = job(CollectJobType.FINANCIAL_BACKFILL, exec -> executed.set(true));
+
+    assertThatThrownBy(() -> orchestrator(job, Runnable::run).trigger(CollectJobType.FINANCIAL_BACKFILL, null, TriggerType.API))
+        .isInstanceOf(CollectRequestException.class).hasMessageContaining("2026-11-11");
+    assertThat(executed).isFalse();
+    verify(runService, never()).start(any(), any(), any(), any(), any(), any());
+    verify(notify, never()).sendMessage(any(NotifyRequest.class));
+  }
+
+  @Test
   @DisplayName("미등록 잡·형식 오류·앱키 미설정은 run 을 만들지 않고 거부한다")
   void rejectsBeforeCreatingRun() {
     CollectJob job = job(CollectJobType.MASTER, exec -> {

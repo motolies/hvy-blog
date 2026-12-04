@@ -61,7 +61,7 @@ class FullBackfillJobTest {
       if (type == CollectJobType.INVESTOR_BACKFILL) {
         throw new CollectAlreadyRunningException(type, 55L);
       }
-      CollectStatus status = type == CollectJobType.FINANCIAL_BACKFILL ? CollectStatus.FAILED : CollectStatus.SUCCESS;
+      CollectStatus status = type == CollectJobType.OVERSEAS_BACKFILL ? CollectStatus.FAILED : CollectStatus.SUCCESS;
       return new StockCollectOrchestrator.TriggerResult(finished(called.size(), type, status, 10), false);
     });
     CollectExecution exec = parent();
@@ -71,14 +71,14 @@ class FullBackfillJobTest {
     List<CollectJobType> order = FullBackfillJob.ORDER;
     assertThat(called).containsExactlyElementsOf(order);
     assertThat(exec.processedCount()).isEqualTo(order.size() - 1); // 409 로 건너뛴 1단계 제외
-    assertThat(exec.failureCount()).isEqualTo(2);                   // INVESTOR(409) + FINANCIAL(FAILED)
+    assertThat(exec.failureCount()).isEqualTo(2);                   // INVESTOR(409) + OVERSEAS(FAILED)
     assertThat(exec.totalRows()).isEqualTo((order.size() - 1) * 10L);
     List<Map<String, Object>> steps = (List<Map<String, Object>>) exec.metadataSnapshot().get("steps");
     assertThat(steps).hasSize(order.size());
     int investor = order.indexOf(CollectJobType.INVESTOR_BACKFILL);
     assertThat(steps.get(investor).get("status")).isEqualTo("SKIPPED_RUNNING");
     assertThat(steps.get(investor).get("runId")).isEqualTo(55L);
-    assertThat(steps.get(order.indexOf(CollectJobType.FINANCIAL_BACKFILL)).get("status")).isEqualTo("FAILED");
+    assertThat(steps.get(order.indexOf(CollectJobType.OVERSEAS_BACKFILL)).get("status")).isEqualTo("FAILED");
   }
 
   @Test
@@ -99,8 +99,13 @@ class FullBackfillJobTest {
     }
     assertThat(FullBackfillJob.subRequest(CollectJobType.PRICE_BACKFILL, request)).isSameAs(request);
     assertThat(FullBackfillJob.ORDER).containsSubsequence(CollectJobType.INVESTOR_BACKFILL, CollectJobType.VALUATION,
-        CollectJobType.MARKET_STAT, CollectJobType.MARKET_INVESTOR_BACKFILL, CollectJobType.ETF_NAV_BACKFILL,
-        CollectJobType.FINANCIAL_BACKFILL);
+        CollectJobType.MARKET_STAT, CollectJobType.MARKET_INVESTOR_BACKFILL, CollectJobType.ETF_NAV_BACKFILL);
+  }
+
+  @Test
+  @DisplayName("종료된 잡(KIS 재무분석 API 종료)은 전체 백필 단계에 넣지 않는다")
+  void orderExcludesRetiredJobs() {
+    assertThat(FullBackfillJob.ORDER).doesNotContainAnyElementsOf(StockCollectOrchestrator.RETIRED.keySet());
   }
 
   @Test

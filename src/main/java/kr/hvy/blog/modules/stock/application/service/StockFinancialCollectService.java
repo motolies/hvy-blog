@@ -3,6 +3,7 @@ package kr.hvy.blog.modules.stock.application.service;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import kr.hvy.blog.modules.stock.client.FinancialKind;
 import kr.hvy.blog.modules.stock.client.KisMarketDataPort;
 import kr.hvy.blog.modules.stock.domain.code.CollectJobType;
@@ -51,7 +52,14 @@ public class StockFinancialCollectService implements CollectJob {
     List<StockCollectCheckpoint> pending = checkpointService.findResumable(CollectJobType.FINANCIAL_BACKFILL, RESUMABLE_FETCH_LIMIT)
         .stream().filter(cp -> targets.contains(cp.getId().getTargetKey())).toList();
     Map<String, String> settleMonths = targetResolver.settleMonths(tickers);
+    SystemicFailureGuard guard = new SystemicFailureGuard();
+    AtomicInteger skipped = new AtomicInteger();
     runner.run(execution, pending, checkpoint -> {
+      if (guard.isOpen()) {
+        // 체크포인트를 건드리지 않아 PENDING 으로 남는다 — 원인 해소 후 같은 잡을 다시 돌리면 이어서 받는다
+        skipped.incrementAndGet();
+        return;
+      }
       String ticker = checkpoint.getId().getTargetKey();
       checkpoint.start(execution.runId());
       StockCollectCheckpoint cp = checkpointService.save(checkpoint);
@@ -59,30 +67,55 @@ public class StockFinancialCollectService implements CollectJob {
         execution.addRows(collectOne(execution, ticker, settleMonths.get(ticker)));
         cp.markDone();
         execution.targetDone();
+        guard.onSuccess();
       } catch (RuntimeException e) {
         cp.markFailed(e.getMessage());
         execution.recordFailure(ticker, e.getMessage());
+        guard.onFailure(e);
       } finally {
         checkpointService.save(cp);
         execution.flush();
       }
     });
+    abortIfSystemic(guard, skipped.get());
   }
 
   /**
    * 주간 재조회: 체크포인트 없이 전 종목을 다시 받아 정정만 추가한다.
+   * KIS 가 재무 API 자체를 거절하면(성공 0건 + 같은 업무 오류 연속) 남은 종목을 건너뛰고 예외로 단계를 FAILED 처리한다.
    */
   public void collectAll(CollectExecution execution, List<String> tickers) {
     Map<String, String> settleMonths = targetResolver.settleMonths(tickers);
+    SystemicFailureGuard guard = new SystemicFailureGuard();
+    AtomicInteger skipped = new AtomicInteger();
     runner.run(execution, tickers, ticker -> {
+      if (guard.isOpen()) {
+        skipped.incrementAndGet();
+        return;
+      }
       try {
         execution.addRows(collectOne(execution, ticker, settleMonths.get(ticker)));
         execution.targetDone();
+        guard.onSuccess();
       } catch (RuntimeException e) {
         execution.recordFailure(ticker, e.getMessage());
+        guard.onFailure(e);
       }
     });
     execution.flush();
+    abortIfSystemic(guard, skipped.get());
+  }
+
+  /**
+   * 차단기가 열렸으면 예외를 던진다. 주간 파이프라인에서는 PipelineSteps 가 단계 FAILED 로, 단독 백필에서는 오케스트레이터가 run FAILED 로 알린다.
+   * Slack 단계 토막이 120자에서 잘리므로 오류 코드·미처리 수를 앞에 둔다.
+   */
+  private static void abortIfSystemic(SystemicFailureGuard guard, int skipped) {
+    if (guard.isOpen()) {
+      throw new IllegalStateException(String.format(
+          "재무 API 거절(%s) — 성공 0건인 채 %d건 연속이라 중단, 미처리 %d종목. KIS 응답 확인 후 재실행",
+          guard.trippedCode(), guard.threshold(), skipped));
+    }
   }
 
   /**

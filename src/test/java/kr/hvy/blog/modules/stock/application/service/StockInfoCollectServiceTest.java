@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import kr.hvy.blog.modules.stock.application.dto.BackfillRequest;
+import kr.hvy.blog.modules.stock.client.KisApiException;
 import kr.hvy.blog.modules.stock.client.KisMarketDataPort;
 import kr.hvy.blog.modules.stock.client.KisProperties;
 import kr.hvy.blog.modules.stock.client.dto.KisStockInfoResponse;
@@ -136,6 +137,33 @@ class StockInfoCollectServiceTest {
     assertThat(result).isEqualTo(new StockInfoCollectService.InfoResult(1, 1, 1, 0));
     assertThat(execution.metadataSnapshot()).doesNotContainKeys("targets", "fetched", "applied");
     assertThat(execution.totalRows()).isEqualTo(1);
+  }
+
+  @Test
+  @DisplayName("KIER2620(조회할 자료가 없습니다)은 실패가 아니라 미발견이다 — 2026-11-29 run=430 의 000000 재현")
+  void collect_treatsNoDataAsNotFound() {
+    when(marketDataPort.fetchStockInfo(eq("000000"), any()))
+        .thenThrow(new KisApiException("CTPF1002R", 200, "7", "KIER2620", false, "KIS 업무 오류: KIER2620 조회할 자료가 없습니다", null));
+    CollectExecution execution = execution(List.of("000000"));
+
+    StockInfoCollectService.InfoResult result = service.collect(execution, List.of("000000"));
+
+    assertThat(result).isEqualTo(new StockInfoCollectService.InfoResult(1, 0, 0, 0));
+    assertThat(execution.failureCount()).isZero();
+    assertThat(execution.processedCount()).isEqualTo(1);
+  }
+
+  @Test
+  @DisplayName("그 밖의 KIS 업무 오류는 그대로 실패로 기록한다")
+  void collect_recordsOtherBusinessErrorsAsFailure() {
+    when(marketDataPort.fetchStockInfo(eq("082640"), any()))
+        .thenThrow(new KisApiException("CTPF1002R", 200, "1", "OPSQ0001", false, "KIS 업무 오류: OPSQ0001", null));
+    CollectExecution execution = execution(List.of("082640"));
+
+    service.collect(execution, List.of("082640"));
+
+    assertThat(execution.failureCount()).isEqualTo(1);
+    assertThat(execution.processedCount()).isZero();
   }
 
   private CollectExecution execution(List<String> tickers) {

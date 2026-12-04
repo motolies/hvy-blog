@@ -5,10 +5,12 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import kr.hvy.blog.modules.stock.client.KisApiException;
 import kr.hvy.blog.modules.stock.client.KisMarketDataPort;
 import kr.hvy.blog.modules.stock.client.KisValues;
 import kr.hvy.blog.modules.stock.client.dto.KisStockInfoResponse;
 import kr.hvy.blog.modules.stock.domain.code.CollectJobType;
+import kr.hvy.blog.modules.stock.domain.code.KisErrorCode;
 import kr.hvy.blog.modules.stock.domain.code.MarketType;
 import kr.hvy.blog.modules.stock.domain.entity.StockMaster;
 import kr.hvy.blog.modules.stock.repository.StockMasterRepository;
@@ -90,6 +92,14 @@ public class StockInfoCollectService implements CollectJob {
           fetched.add(new Fetched(ticker, output));
         }
         execution.targetDone();
+      } catch (KisApiException e) {
+        if (KisErrorCode.isNoData(e.getMsgCd())) {
+          // KIS 에 없는 코드(예탁원 기업행사의 000000 등)는 조회 결과가 없는 것이지 수집 실패가 아니다 — 매주 PARTIAL 을 만들지 않는다
+          log.info("주식기본조회 자료 없음(미발견으로 처리): ticker={}", ticker);
+          execution.targetDone();
+        } else {
+          execution.recordFailure(ticker, e.getMessage());
+        }
       } catch (RuntimeException e) {
         execution.recordFailure(ticker, e.getMessage());
       }

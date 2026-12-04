@@ -17,6 +17,12 @@ public final class KisErrorCode {
   /** 조회할 자료가 없습니다 (rt_cd=7, 2026-11-29 WEEKLY run=430 주식기본조회 CTPF1002R 실측) */
   public static final String NO_DATA = "KIER2620";
 
+  /**
+   * 호출 후처리(MCI전송) 오류 — KIS 백엔드 일시 장애. HTTP 200·rt_cd=1 로 온다.
+   * 2026-11-18 DAILY run=399 실측: 19:14~19:29 KST 15분간 공매도·신용·프로그램 3개 API 에서 간헐 발생(같은 시간대에 성공도 섞임).
+   */
+  public static final String BACKEND_TRANSIENT = "OPSQ0008";
+
   /** 토큰 만료·유효하지 않은 토큰 계열 (커뮤니티 보고, 미검증) */
   private static final Set<String> TOKEN_INVALID_CODES = Set.of("EGW00121", "EGW00123");
 
@@ -35,6 +41,13 @@ public final class KisErrorCode {
    */
   public static boolean isNoData(String msgCd) {
     return NO_DATA.equals(msgCd);
+  }
+
+  /**
+   * 업무 오류 모양(HTTP 200·rt_cd≠0)으로 오지만 잠시 뒤 다시 부르면 풀리는 KIS 백엔드 일시 오류인지 판정한다.
+   */
+  public static boolean isBackendTransient(String msgCd) {
+    return BACKEND_TRANSIENT.equals(msgCd);
   }
 
   /**

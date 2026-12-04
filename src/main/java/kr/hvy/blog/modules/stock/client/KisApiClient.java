@@ -60,7 +60,7 @@ public class KisApiClient {
    * GET 호출. 재시도 정책:
    * <ul>
    *   <li>EGW00201(초당 한도) → 리미터 하향 후 1초 대기, 최대 {@value #MAX_ATTEMPTS}회</li>
-   *   <li>5xx / 네트워크 오류 → 지수 백오프(0.5s→…, 상한 30s) + 지터</li>
+   *   <li>5xx / 네트워크 오류 / OPSQ0008(백엔드 일시 장애, HTTP 200) → 지수 백오프(0.5s→…, 상한 30s) + 지터</li>
    *   <li>401 / 토큰 무효 코드 → 강제 재발급 후 1회만 재시도</li>
    *   <li>rt_cd != "0" 업무 오류, 기타 4xx → 즉시 실패</li>
    * </ul>
@@ -176,7 +176,8 @@ public class KisApiClient {
     if (raw.status() == HttpStatus.UNAUTHORIZED.value() || KisErrorCode.isTokenInvalid(raw.msgCd())) {
       return Outcome.TOKEN_INVALID;
     }
-    if (raw.status() >= 500) {
+    if (raw.status() >= 500 || KisErrorCode.isBackendTransient(raw.msgCd())) {
+      // OPSQ0008 은 HTTP 200 으로 오는 백엔드 일시 장애라 서버 오류와 같은 백오프 재시도에 태운다
       return Outcome.SERVER_ERROR;
     }
     if (raw.status() >= 200 && raw.status() < 300) {

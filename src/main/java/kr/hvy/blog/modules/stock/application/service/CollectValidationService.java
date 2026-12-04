@@ -109,7 +109,10 @@ public class CollectValidationService implements CollectJob {
     int active = count("SELECT COUNT(*) FROM tb_stock_master WHERE is_active = TRUE AND is_suspended = FALSE "
         + "AND security_group IN (" + groupList + ")");
     int priced = count("SELECT COUNT(*) FROM tb_stock_daily_price p JOIN tb_stock_master m ON m.ticker = p.ticker "
-        + "WHERE p.trade_date = ? AND m.is_active = TRUE AND m.security_group IN (" + groupList + ")", tradeDate);
+        // 분모(active)와 같은 모집단이어야 한다 — 거래정지 종목도 일봉은 들어오므로 여기서 빼지 않으면 그 수만큼 매일 어긋난다
+        // (2026-11: 정지 ≈107종목 → 차이 4% 로 매일 #hvy-error 오탐)
+        + "WHERE p.trade_date = ? AND m.is_active = TRUE AND m.is_suspended = FALSE "
+        + "AND m.security_group IN (" + groupList + ")", tradeDate);
     BigDecimal ratio = active == 0 ? BigDecimal.ZERO
         : BigDecimal.valueOf(Math.abs(active - priced)).divide(BigDecimal.valueOf(active), 4, RoundingMode.HALF_UP);
 

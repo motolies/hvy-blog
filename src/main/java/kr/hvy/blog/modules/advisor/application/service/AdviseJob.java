@@ -8,9 +8,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import kr.hvy.blog.modules.advisor.application.AdvisorProperties;
 import kr.hvy.blog.modules.advisor.application.slack.DailyAdviceMessage;
+import kr.hvy.blog.modules.advisor.client.llm.AdviceResponse;
 import kr.hvy.blog.modules.advisor.client.llm.LlmProvider;
 import kr.hvy.blog.modules.advisor.domain.code.AdviceKind;
 import kr.hvy.blog.modules.advisor.domain.code.AdviceVariant;
@@ -37,6 +39,7 @@ import kr.hvy.blog.modules.advisor.repository.jdbc.PromptInputWriter;
 import kr.hvy.blog.modules.advisor.repository.jdbc.WeightSetRepository;
 import kr.hvy.blog.modules.stock.domain.model.MarketClock;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.commons.lang3.StringUtils;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -71,6 +74,15 @@ public class AdviseJob implements AdvisorJob {
   static final String H20_SKIP = "H20 은 추세·섹터·테마·국면 입력만(뉴스·메모리 없음) — 채점·IC 는 DAILY ADVISE 몫, 섀도는 QUANT_TOPN 만";
   /** LLM 섀도를 LIVE 와 공급자가 달라 저장하지 않았을 때 남기는 메타 키 접두 — 뒤에 ".{variant}" 가 붙고 값은 {live, shadow, fallbackReason?} */
   static final String SHADOW_PROVIDER_MISMATCH = "shadowProviderMismatch";
+  /** LLM 섀도가 빈 판단이라 저장하지 않았을 때 남기는 메타 키 접두 — 뒤에 ".{variant}" 가 붙고 값은 불완전 사유 목록(AdviceCompleteness) */
+  static final String SHADOW_INCOMPLETE = "shadowIncomplete";
+  /** 빈 판단을 다시 물었을 때 남기는 run 메타 키 — 값은 {attempts, reasons(첫 시도 사유), firstRaw(첫 응답 원문, 절단)} */
+  static final String JUDGE_RETRY = "judgeRetry";
+  /** 재요청 때 시스템 프롬프트 끝에만 덧붙이는 보정 문구 — 프롬프트 파일·버전(PromptResources)은 그대로다 */
+  static final String RETRY_NOTE = "\n\n[재요청] 직전 응답은 summary·rationale·thesis·risk 중 일부가 비어 있어 거부됐다. "
+      + "모든 문자열 필드를 위 규칙대로 빠짐없이 채워 다시 답하라.";
+  /** judgeRetry.firstRaw 의 길이 상한 — prompt_input 은 (run_id, variant) PK 라 최종 응답만 남아 첫 응답은 run 메타에만 보존된다 */
+  static final int RETRY_RAW_LIMIT = 4000;
 
   private final AdvisorProperties properties;
   private final AdvisorGateService gate;
@@ -325,14 +337,13 @@ public class AdviseJob implements AdvisorJob {
     String schema = AdviceSchemaFactory.schemaJson(payload.candidateTickers(), payload.sectorCodes(), payload.newsIds());
     String promptVersion = promptVersion(kind);
 
-    // ⑤ 판단 (필수) → ⑥ 가드
-    final MarketJudgeClient.JudgeResult[] judged = new MarketJudgeClient.JudgeResult[1];
-    steps.runOrThrow("JUDGE", () -> judged[0] = judge.judge(systemPrompt(kind), payload, schema));
-    MarketJudgeClient.JudgeResult jr = judged[0];
-    execution.recordLlmUsage(jr.provider(), jr.model(), promptVersion, jr.usage(), jr.reasoningTokens(), jr.cachedTokens());
+    // ⑤ 판단 (필수) → ⑥ 가드. 빈 판단이면 1회 다시 묻고, 두 번 다 비면 관망으로 바꾼다(judgeWithRetry)
     List<CandidateRow> included = candidates.subList(0, payload.candidatesIncluded());
     // M6: 합성 국면의 사전 등록 정책 표 한도를 가드가 기계 강제한다(LIVE·ADHOC·H20·LLM 섀도 모두 같은 표 — 섀도가 LIVE 와 한 요인만 다르게)
-    AdviceGuard.Result guarded = guard.validate(jr.response(), included, sectorContext, trendCodes, news, market.policy(), plan.bounds());
+    Judged judged = judgeWithRetry(execution, steps, kind, payload, schema, promptVersion,
+        response -> guard.validate(response, included, sectorContext, trendCodes, news, market.policy(), plan.bounds()));
+    MarketJudgeClient.JudgeResult jr = judged.jr();
+    AdviceGuard.Result guarded = judged.guarded();
     execution.putMetadata("guard", guarded.stats());
     if (market.regime() != null) {
       execution.putMetadata("regime", market.regime().labelText());
@@ -444,6 +455,57 @@ public class AdviseJob implements AdvisorJob {
     return kind == AdviceKind.H20 ? prompts.h20Sha256() : prompts.adviceSha256();
   }
 
+  /** LIVE 판단 1건: 최종 시도의 LLM 응답과 그 가드 결과(두 번 다 빈 판단이면 관망으로 바꾼 결과) */
+  private record Judged(MarketJudgeClient.JudgeResult jr, AdviceGuard.Result guarded) {
+  }
+
+  /**
+   * LIVE 판단 → 가드 → 빈 판단 차단(2026-12-21, {@link AdviceCompleteness}). 시도마다 사용량·비용을 누적한다.
+   * <ol>
+   *   <li>JUDGE(필수): 실패하면 잡 전체가 FAILED — 기존과 같다</li>
+   *   <li>가드 결과가 빈 판단이면 같은 payload·schema 로 1회만 다시 묻는다(JUDGE_RETRY, 시스템 프롬프트 끝에 {@link #RETRY_NOTE}).
+   *       run 메타 {@link #JUDGE_RETRY} 에 첫 시도 사유·첫 응답 원문을 남긴다(원인 분석용)</li>
+   *   <li>재요청도 빈 판단이면(또는 재요청 호출이 실패하면 — 격리, 첫 응답으로) 픽을 비운 관망 결과로 바꾸고 run 을 PARTIAL 로 둬 운영 알림(#hvy-notify)을 낸다.
+   *       저장·발행은 기존 관망 경로를 그대로 탄다</li>
+   * </ol>
+   * 돌려주는 JudgeResult 는 최종 시도의 것이라 저장(raw_text·model)·섀도 공급자 비교가 그 응답을 본다.
+   *
+   * @param validate LLM 응답 → 가드 결과 (LIVE 의 후보·섹터 맥락·정책 표로 묶인 가드)
+   */
+  private Judged judgeWithRetry(AdvisorExecution execution, AdvisorSteps steps, AdviceKind kind, PromptPayload payload, String schema,
+      String promptVersion, Function<AdviceResponse, AdviceGuard.Result> validate) {
+    final MarketJudgeClient.JudgeResult[] judged = new MarketJudgeClient.JudgeResult[1];
+    steps.runOrThrow("JUDGE", () -> judged[0] = judge.judge(systemPrompt(kind), payload, schema));
+    MarketJudgeClient.JudgeResult jr = judged[0];
+    execution.recordLlmUsage(jr.provider(), jr.model(), promptVersion, jr.usage(), jr.reasoningTokens(), jr.cachedTokens());
+    AdviceGuard.Result guarded = validate.apply(jr.response());
+    List<String> reasons = AdviceCompleteness.reasons(guarded);
+    if (reasons.isEmpty()) {
+      return new Judged(jr, guarded);
+    }
+
+    Map<String, Object> retry = new LinkedHashMap<>();
+    retry.put("attempts", 2);
+    retry.put("reasons", List.copyOf(reasons));
+    retry.put("firstRaw", StringUtils.truncate(jr.rawText(), RETRY_RAW_LIMIT));
+    execution.putMetadata(JUDGE_RETRY, retry);
+    log.warn("빈 판단 — 1회 재요청: kind={}, reasons={}, provider={}, baseDate={}, runId={}", kind, reasons, jr.provider(), execution.baseDate(),
+        execution.runId());
+    judged[0] = null;
+    boolean retried = steps.run("JUDGE_RETRY", () -> judged[0] = judge.judge(systemPrompt(kind) + RETRY_NOTE, payload, schema));
+    if (retried && judged[0] != null) {
+      jr = judged[0];
+      execution.recordLlmUsage(jr.provider(), jr.model(), promptVersion, jr.usage(), jr.reasoningTokens(), jr.cachedTokens());
+      guarded = validate.apply(jr.response());
+      reasons = AdviceCompleteness.reasons(guarded);
+      if (reasons.isEmpty()) {
+        return new Judged(jr, guarded);
+      }
+    }
+    execution.markPartial((retried ? "빈 판단 2회(" : "빈 판단 후 재요청 실패(") + String.join(", ", reasons) + ") — 픽 없이 관망으로 저장·발행, 모델 응답 점검 필요");
+    return new Judged(jr, AdviceCompleteness.abstain(guarded, reasons, 2));
+  }
+
   /**
    * DAILY 가 아닌 판단(ADHOC·H20)을 막을 사유. DAILY 게이트의 "이미 판단함"(DAILY LIVE 존재)과 마감은 이 종류들과 무관하므로 영업일·입력 준비만 보고,
    * 같은 기준일 같은 종류 LIVE 가 이미 있으면 막는다 — 유니크 (base_date, advice_kind, variant) 때문이기도 하지만, 기준일이 같으면 입력(일봉 지표)이 같아
@@ -535,6 +597,8 @@ public class AdviseJob implements AdvisorJob {
    * <p>
    * 판단 주체도 그 "한 요인" 밖이어야 한다: 섀도 호출이 LIVE 와 다른 공급자로 답했으면(둘 다 알려져 있고 서로 다름 — 호출 사이의 폴백·차단 해제) 저장하지 않고
    * warn 로그와 메타만 남긴다. 호출은 이미 일어났으므로 사용량·비용은 기록한다. 어느 한쪽이라도 공급자 표시가 없으면(null) 비교할 수 없어 기존대로 저장한다.
+   * <p>
+   * 가드 뒤 빈 판단({@link AdviceCompleteness})이면 재요청 없이 저장하지 않고 {@link #SHADOW_INCOMPLETE} 메타에 사유만 남긴다(2026-12-21).
    *
    * @param liveProvider 이 run 의 LIVE 판단에 답한 공급자 (공급자 표시가 없으면 null)
    */
@@ -564,6 +628,13 @@ public class AdviseJob implements AdvisorJob {
     List<CandidateRow> included = screened.candidates().subList(0, payload.candidatesIncluded());
     Map<String, MarketTrendCode> trendCodes = market.trendCodes();
     AdviceGuard.Result guarded = guard.validate(jr.response(), included, sectorContext, trendCodes, news, market.policy());
+    List<String> incomplete = AdviceCompleteness.reasons(guarded);
+    if (!incomplete.isEmpty()) {
+      execution.putMetadata(SHADOW_INCOMPLETE + "." + variant.getCode(), incomplete);
+      log.warn("LLM 섀도 저장 생략 — 빈 판단이라 LIVE 와 비교할 수 없다: variant={}, reasons={}, provider={}, baseDate={}, runId={}",
+          variant, incomplete, jr.provider(), screened.baseDate(), execution.runId());
+      return;
+    }
     AdviceHeader header = AdviceHeader.builder().runId(execution.runId()).baseDate(screened.baseDate()).adviceKind(AdviceKind.DAILY)
         .variant(variant).horizonDays(properties.getHorizonDays())
         .regimeCode(guarded.regime()).kospiDir(guarded.kospiDir()).kosdaqDir(guarded.kosdaqDir()).pUp(guarded.pUp())

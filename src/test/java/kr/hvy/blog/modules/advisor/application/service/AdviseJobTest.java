@@ -51,6 +51,7 @@ import org.springframework.ai.chat.metadata.DefaultUsage;
 import org.springframework.ai.chat.model.ChatModel;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.model.Generation;
+import org.springframework.ai.chat.prompt.Prompt;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.mock.env.MockEnvironment;
 
@@ -78,18 +79,34 @@ class AdviseJobTest {
   private final RecordingTransactionManager tx = new RecordingTransactionManager();
   private final LocalDate base = LocalDate.of(2026, 9, 11);
   private final AtomicInteger llmCalls = new AtomicInteger();
-  /** 후보 T00~T02 를 고르고 T00 은 입력 특징(r20=0.012345)을 허용오차 안에서 인용. 매수 전용(advice-v9) 스키마라 direction 이 없다 */
+  /**
+   * 후보 T00~T02 를 고르고 T00 은 입력 특징(r20=0.012345)을 허용오차 안에서 인용. 매수 전용(advice-v9) 스키마라 direction 이 없다.
+   * 문장 필드는 빈 판단 하한(AdviceCompleteness: summary·rationale·thesis 20자, risk 10자)을 넘는다
+   */
   static final String REPLY = """
-      {"regime":{"code":"RISK_ON","kospiDir":"UP","kosdaqDir":"NEUTRAL","pUp":"0.70","rationale":"근거"},
+      {"regime":{"code":"RISK_ON","kospiDir":"UP","kosdaqDir":"NEUTRAL","pUp":"0.70","rationale":"외국인 순매수와 반도체 업종 강세가 이어져 위험 선호가 우세하다"},
        "trendOutlook":{"kospi":{"persist":"BEYOND_20D","confidence":"0.70","invalidation":"BELOW_MA20"},
                        "kosdaq":{"persist":"WITHIN_5D","confidence":"0.60","invalidation":"NONE"}},
        "sectors":[{"code":"G2510","reason":"반도체"}],
-       "picks":[{"ticker":"T00","conviction":"0.80","thesis":"t","risk":"r","citedFeatures":[{"name":"r20","value":0.0123}]},
-                {"ticker":"T01","conviction":"0.65","thesis":"t","risk":"r","citedFeatures":[]},
-                {"ticker":"T02","conviction":"0.60","thesis":"t","risk":"r","citedFeatures":[]}],
-       "summary":"요약"}
+       "picks":[{"ticker":"T00","conviction":"0.80","thesis":"20일 모멘텀이 상위권이고 소속 섹터가 세 구간 모두 시장을 이겼다","risk":"단기 과열 뒤 차익 실현 매물","citedFeatures":[{"name":"r20","value":0.0123}]},
+                {"ticker":"T01","conviction":"0.65","thesis":"외국인 수급이 5일 연속 순매수로 돌아서며 추세가 살아났다","risk":"수급 반전 시 되돌림 가능","citedFeatures":[]},
+                {"ticker":"T02","conviction":"0.60","thesis":"52주 고점 근처에서 거래량이 늘며 돌파를 시도하고 있다","risk":"돌파 실패 시 고점 매물 부담","citedFeatures":[]}],
+       "summary":"반도체 주도의 위험 선호 국면에서 모멘텀 상위 3종목을 매수한다"}
+      """;
+  /** 운영에서 관측된 빈 판단(2026-12): 정상 JSON 이지만 요약·근거·논거·리스크가 비었고("x" 포함) 픽 1개 */
+  static final String EMPTY_REPLY = """
+      {"regime":{"code":"RISK_ON","kospiDir":"UP","kosdaqDir":"NEUTRAL","pUp":"0.70","rationale":""},
+       "trendOutlook":{"kospi":{"persist":"BEYOND_20D","confidence":"0.70","invalidation":"BELOW_MA20"},
+                       "kosdaq":{"persist":"WITHIN_5D","confidence":"0.60","invalidation":"NONE"}},
+       "sectors":[{"code":"G2510","reason":""}],
+       "picks":[{"ticker":"T00","conviction":"0.80","thesis":"","risk":"","citedFeatures":[]}],
+       "summary":"x"}
       """;
   private String llmReply = REPLY;
+  /** n번째(1부터) LLM 호출의 응답 본문 — 기본은 모든 호출이 llmReply. 재요청(빈 판단 차단)처럼 호출마다 다른 응답이 필요한 테스트가 바꾼다 */
+  private IntFunction<String> replyOfCall = n -> llmReply;
+  /** 스텁이 받은 프롬프트(호출 순) — 재요청의 시스템 프롬프트·payload 검증용 */
+  private final List<Prompt> prompts = new java.util.concurrent.CopyOnWriteArrayList<>();
   /** n번째(1부터) LLM 호출에 답한 공급자 — 기본은 공급자 표시 없음(null). 폴백 래퍼가 호출마다 다른 공급자로 답하는 상황을 흉내 낸다 */
   private IntFunction<LlmProvider> providerOfCall = n -> null;
   /** OpenAI 가 답한 호출에 실을 폴백 사유(래퍼가 싣는 llm.fallbackReason) */
@@ -100,7 +117,9 @@ class AdviseJobTest {
   @BeforeEach
   void setUp() {
     ChatModel stub = prompt -> {
-      LlmProvider provider = providerOfCall.apply(llmCalls.incrementAndGet());
+      int call = llmCalls.incrementAndGet();
+      prompts.add(prompt);
+      LlmProvider provider = providerOfCall.apply(call);
       ChatResponseMetadata.Builder metadata = ChatResponseMetadata.builder().id("resp").model("judge-x").usage(new DefaultUsage(6000, 1900));
       if (provider != null) {
         metadata.keyValue(LlmResponses.PROVIDER_METADATA_KEY, provider.name());
@@ -108,7 +127,7 @@ class AdviseJobTest {
       if (provider == LlmProvider.OPENAI && fallbackReason != null) {
         metadata.keyValue(LlmResponses.FALLBACK_REASON_METADATA_KEY, fallbackReason);
       }
-      return new ChatResponse(List.of(new Generation(new AssistantMessage(llmReply))), metadata.build());
+      return new ChatResponse(List.of(new Generation(new AssistantMessage(replyOfCall.apply(call)))), metadata.build());
     };
     job = new AdviseJob(properties, gate, icService, marketFeatures, screening, weightSets, new AdvicePromptBuilder(properties), new PromptResources(),
         new MarketJudgeClient(ChatClient.create(stub), "judge-x"), adviceWriter, promptInputs, lessons, notifier, hookProvider, newsProvider,
@@ -577,6 +596,140 @@ class AdviseJobTest {
     assertThat(execution.metadata("abstain")).isEqualTo(true);
     verify(adviceWriter).insertPicks(eq(843L), eq(List.of()));
     verify(notifier).publish(any(SlackMessage.class));
+  }
+
+  // ----- 빈 판단 차단(2026-12-21): 불완전하면 1회 재요청, 두 번 다 비면 관망 + PARTIAL -----
+
+  @Test
+  @DisplayName("빈 판단 차단: 첫 응답이 빈 판단이면 같은 payload 로 1회 재요청하고, 두 번째가 완전하면 그 응답으로 픽을 정상 저장·발행한다 — 첫 응답은 judgeRetry 메타에만 남는다")
+  void incompleteThenCompleteRetriesOnce() {
+    replyOfCall = n -> n == 1 ? EMPTY_REPLY : REPLY;
+
+    AdvisorExecution execution = execution();
+    job.execute(execution);
+
+    assertThat(execution.decideStatus()).as("재요청으로 회복하면 SUCCESS").isEqualTo(AdvisorStatus.SUCCESS);
+    assertThat(llmCalls.get()).as("첫 시도 + 재요청 1회").isEqualTo(2);
+    assertThat(execution.llmCalls()).as("시도마다 사용량을 누적").isEqualTo(2);
+    assertThat(execution.promptTokens()).isEqualTo(12_000);
+    // 재요청: 같은 user payload, 시스템 프롬프트 끝에만 보정 문구
+    assertThat(prompts.get(1).getUserMessage().getText()).isEqualTo(prompts.get(0).getUserMessage().getText());
+    assertThat(prompts.get(0).getSystemMessage().getText()).doesNotContain("[재요청]");
+    assertThat(prompts.get(1).getSystemMessage().getText()).isEqualTo(prompts.get(0).getSystemMessage().getText() + AdviseJob.RETRY_NOTE);
+
+    @SuppressWarnings("unchecked")
+    ArgumentCaptor<List<PickRow>> picks = ArgumentCaptor.forClass(List.class);
+    verify(adviceWriter, org.mockito.Mockito.times(2)).insertPicks(anyLong(), picks.capture());
+    assertThat(picks.getAllValues().get(1)).extracting(PickRow::ticker).containsExactly("T00", "T01", "T02");
+    ArgumentCaptor<AdviceHeader> headers = ArgumentCaptor.forClass(AdviceHeader.class);
+    verify(adviceWriter, org.mockito.Mockito.times(2)).insertHeader(headers.capture());
+    AdviceHeader live = headers.getAllValues().get(1);
+    assertThat(live.summary()).startsWith("반도체 주도");
+    assertThat(live.kospiDir()).isEqualTo(kr.hvy.blog.modules.advisor.domain.code.DirectionCall.UP);
+    assertThat(live.guard()).doesNotContainKey("incomplete");
+    ArgumentCaptor<kr.hvy.blog.modules.advisor.domain.model.PromptInputRow> inputs = ArgumentCaptor.forClass(kr.hvy.blog.modules.advisor.domain.model.PromptInputRow.class);
+    verify(promptInputs).upsert(inputs.capture());
+    assertThat(inputs.getValue().rawOutput()).as("입력 스냅샷은 최종 시도의 응답").isEqualTo(REPLY);
+    verify(notifier).publish(any(SlackMessage.class));
+    verify(adviceWriter).markPublished(eq(843L), any());
+
+    @SuppressWarnings("unchecked")
+    Map<String, Object> retry = (Map<String, Object>) execution.metadata(AdviseJob.JUDGE_RETRY);
+    assertThat(retry).containsEntry("attempts", 2)
+        .containsEntry("reasons", List.of("summary", "rationale", "thesis:T00", "risk:T00"))
+        .containsEntry("firstRaw", EMPTY_REPLY);
+    assertThat(execution.steps()).filteredOn(step -> step.name().startsWith("JUDGE")).extracting(AdvisorExecution.StepResult::name, AdvisorExecution.StepResult::status)
+        .containsExactly(org.assertj.core.groups.Tuple.tuple("JUDGE", "OK"), org.assertj.core.groups.Tuple.tuple("JUDGE_RETRY", "OK"));
+    assertThat(execution.metadata("abstain")).isNull();
+  }
+
+  @Test
+  @DisplayName("빈 판단 차단: 재요청까지 빈 판단이면 픽 0행·고정 문구 summary·방향 콜 null 의 관망으로 저장·발행하고, guard_json 에 incomplete 를 남기며 run 은 PARTIAL(운영 알림)")
+  void incompleteTwiceAbstainsAndAlerts() {
+    replyOfCall = n -> EMPTY_REPLY;
+
+    AdvisorExecution execution = execution();
+    job.execute(execution);
+
+    assertThat(execution.decideStatus()).isEqualTo(AdvisorStatus.PARTIAL);
+    assertThat(execution.warnings()).anySatisfy(w -> assertThat(w).contains("빈 판단 2회").contains("thesis:T00"));
+    assertThat(llmCalls.get()).as("재요청은 1회만").isEqualTo(2);
+    assertThat(execution.llmCalls()).isEqualTo(2);
+
+    ArgumentCaptor<AdviceHeader> headers = ArgumentCaptor.forClass(AdviceHeader.class);
+    verify(adviceWriter, org.mockito.Mockito.times(2)).insertHeader(headers.capture());
+    AdviceHeader live = headers.getAllValues().get(1);
+    assertThat(live.variant()).isEqualTo(AdviceVariant.LIVE);
+    assertThat(live.summary()).isEqualTo(AdviceCompleteness.ABSTAIN_SUMMARY);
+    assertThat(live.kospiDir()).as("국면 콜 채점이 건너뛰게 방향은 비운다").isNull();
+    assertThat(live.kosdaqDir()).isNull();
+    @SuppressWarnings("unchecked")
+    Map<String, Object> incomplete = (Map<String, Object>) live.guard().get("incomplete");
+    assertThat(incomplete).containsEntry("attempts", 2).containsEntry("reasons", List.of("summary", "rationale", "thesis:T00", "risk:T00"));
+    assertThat(live.guard()).containsEntry("abstain", true);
+    assertThat(execution.metadata("guard")).as("run 메타 guard 도 같은 stats").isEqualTo(live.guard());
+    assertThat(execution.metadata("abstain")).isEqualTo(true);
+    assertThat(execution.metadata("picks")).isEqualTo(0);
+    assertThat(execution.metadata(AdviseJob.JUDGE_RETRY)).isNotNull();
+    verify(adviceWriter).insertPicks(eq(843L), eq(List.of()));
+
+    ArgumentCaptor<kr.hvy.blog.modules.advisor.domain.model.PromptInputRow> inputs = ArgumentCaptor.forClass(kr.hvy.blog.modules.advisor.domain.model.PromptInputRow.class);
+    verify(promptInputs).upsert(inputs.capture());
+    assertThat(inputs.getValue().rawOutput()).isEqualTo(EMPTY_REPLY);
+    ArgumentCaptor<SlackMessage> published = ArgumentCaptor.forClass(SlackMessage.class);
+    verify(notifier).publish(published.capture());
+    assertThat(published.getValue().getFallbackText()).contains(kr.hvy.blog.modules.advisor.application.slack.DailyAdviceMessage.ABSTAIN_TEXT)
+        .contains(AdviceCompleteness.ABSTAIN_SUMMARY);
+    verify(adviceWriter).markPublished(eq(843L), any());
+  }
+
+  @Test
+  @DisplayName("빈 판단 차단: 재요청 호출 자체가 실패하면(격리) 첫 응답으로 관망 처리한다 — JUDGE_RETRY FAILED, 잡은 FAILED 가 아니라 PARTIAL 로 저장·발행")
+  void retryFailureFallsBackToAbstain() {
+    replyOfCall = n -> n == 1 ? EMPTY_REPLY : "not json";
+
+    AdvisorExecution execution = execution();
+    job.execute(execution);
+
+    assertThat(execution.decideStatus()).isEqualTo(AdvisorStatus.PARTIAL);
+    assertThat(execution.failures()).extracting(AdvisorExecution.Failure::target).contains("STEP:JUDGE_RETRY");
+    assertThat(execution.warnings()).anySatisfy(w -> assertThat(w).contains("빈 판단 후 재요청 실패").contains("summary"));
+    assertThat(execution.llmCalls()).as("실패한 재요청은 응답이 없어 사용량을 남기지 않는다").isEqualTo(1);
+    ArgumentCaptor<AdviceHeader> headers = ArgumentCaptor.forClass(AdviceHeader.class);
+    verify(adviceWriter, org.mockito.Mockito.times(2)).insertHeader(headers.capture());
+    assertThat(headers.getAllValues().get(1).summary()).isEqualTo(AdviceCompleteness.ABSTAIN_SUMMARY);
+    verify(adviceWriter).insertPicks(eq(843L), eq(List.of()));
+    ArgumentCaptor<kr.hvy.blog.modules.advisor.domain.model.PromptInputRow> inputs = ArgumentCaptor.forClass(kr.hvy.blog.modules.advisor.domain.model.PromptInputRow.class);
+    verify(promptInputs).upsert(inputs.capture());
+    assertThat(inputs.getValue().rawOutput()).as("최종 응답 = 첫 응답").isEqualTo(EMPTY_REPLY);
+    verify(notifier).publish(any(SlackMessage.class));
+  }
+
+  @Test
+  @DisplayName("빈 판단 차단: LLM 섀도(LLM_NOMEM)가 빈 판단이면 재요청 없이 저장하지 않고 shadowIncomplete 메타에 사유만 남긴다 — LIVE 는 영향 없음")
+  void incompleteShadowIsNotSaved() {
+    when(recentOutcomes.block(base)).thenReturn(Optional.of(outcomesBlock()));
+    replyOfCall = n -> n == 2 ? EMPTY_REPLY : REPLY;   // ① LIVE 완전 ② LLM_NOMEM 빈 판단
+
+    AdvisorExecution execution = execution();
+    job.execute(execution);
+
+    assertThat(execution.decideStatus()).isEqualTo(AdvisorStatus.SUCCESS);
+    assertThat(llmCalls.get()).as("LIVE + NOMEM, 섀도는 재요청하지 않는다").isEqualTo(2);
+    ArgumentCaptor<AdviceHeader> headers = ArgumentCaptor.forClass(AdviceHeader.class);
+    verify(adviceWriter, org.mockito.Mockito.times(2)).insertHeader(headers.capture());
+    assertThat(headers.getAllValues()).extracting(AdviceHeader::variant).as("LLM_NOMEM 헤더 없음").containsExactly(AdviceVariant.QUANT_TOPN, AdviceVariant.LIVE);
+    @SuppressWarnings("unchecked")
+    ArgumentCaptor<List<PickRow>> picks = ArgumentCaptor.forClass(List.class);
+    verify(adviceWriter, org.mockito.Mockito.times(2)).insertPicks(anyLong(), picks.capture());
+    assertThat(picks.getAllValues().get(1)).extracting(PickRow::ticker).containsExactly("T00", "T01", "T02");
+    verify(promptInputs).upsert(any());
+    verify(notifier).publish(any(SlackMessage.class));
+
+    assertThat(execution.metadata(AdviseJob.SHADOW_INCOMPLETE + ".LLM_NOMEM")).isEqualTo(List.of("summary", "rationale", "thesis:T00", "risk:T00"));
+    assertThat(execution.metadata("shadowNomemAdviceId")).isNull();
+    assertThat(execution.metadata(AdviseJob.JUDGE_RETRY)).as("LIVE 는 재요청 없음").isNull();
+    assertThat(execution.steps()).filteredOn(step -> step.name().equals("SHADOW_NOMEM")).extracting(AdvisorExecution.StepResult::status).containsExactly("OK");
   }
 
   @Test

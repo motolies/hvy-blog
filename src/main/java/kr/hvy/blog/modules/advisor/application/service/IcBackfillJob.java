@@ -80,6 +80,9 @@ public class IcBackfillJob implements AdvisorJob {
   /**
    * 호라이즌 1개: [from, 캘린더 끝 − h] IC 저장 → 학습 호라이즌이면 BACKFILL 세트 생성·활성화. DAILY 결정 호라이즌은 기존 평면 메타 키
    * (icFrom·icTo·icRows·chunks·weightSetId·weights)도 그대로 남긴다. 계산할 날이 없으면 empty.
+   * <p>
+   * 청크가 실패하면 그 지점에서 IC 계산이 멈추므로(뒤 구간 미계산) 가중치 세트를 만들지도 활성화하지도 않는다 — 구멍 난 IC 창으로 학습한 세트가
+   * 기존 활성 세트를 대체하지 않게. 실패 청크 단계는 이미 FAILED 라 run 은 PARTIAL 이고, 같은 요청을 다시 실행하면 된다(IC 저장은 upsert 라 멱등).
    */
   Optional<Map<String, Object>> backfill(AdvisorExecution execution, AdvisorSteps steps, int h, LocalDate from) {
     boolean decision = h == properties.getHorizonDays();
@@ -89,18 +92,29 @@ public class IcBackfillJob implements AdvisorJob {
       log.info("IC 사전 추정 건너뜀: h={}, {} > {}", h, from, end);
       return Optional.empty();
     }
-    int[] result = icService.computeChunked(h, from, end, steps::run);
+    SignalIcService.ChunkedResult result = icService.computeChunked(h, from, end, steps::run);
     Map<String, Object> summary = new LinkedHashMap<>();
     summary.put("icFrom", from.toString());
     summary.put("icTo", end.toString());
-    summary.put("icRows", result[0]);
-    summary.put("chunks", result[1]);
+    summary.put("icRows", result.rows());
+    summary.put("chunks", result.chunks());
+    if (result.failed()) {
+      summary.put("icFailedFrom", result.failedFrom().toString());
+    }
     if (decision) {
       summary.forEach(execution::putMetadata);
     }
+    if (result.failed()) {
+      String skipped = properties.isLearnHorizon(h) ? " — 가중치 세트 생성·활성화 생략" : "";
+      summary.put("weights", "IC 청크 실패로 미계산 구간 있음" + skipped);
+      execution.warn("IC 사전 추정 청크 실패(h=" + h + "): " + result.failedFrom() + "~" + end + " 미계산" + skipped
+          + " — 원인 확인 후 IC_BACKFILL?baseDate=" + result.failedFrom() + "&horizon=" + h + " 로 다시 실행하세요");
+      log.warn("IC 사전 추정 중단(청크 실패): h={}, {}~{}, failedFrom={}, rows={}{}", h, from, end, result.failedFrom(), result.rows(), skipped);
+      return Optional.of(summary);
+    }
     if (!properties.isLearnHorizon(h)) {
       summary.put("weights", "모니터링 호라이즌 — 가중치 학습 안 함");
-      log.info("IC 사전 추정 완료(모니터링): h={}, {}~{}, rows={}", h, from, end, result[0]);
+      log.info("IC 사전 추정 완료(모니터링): h={}, {}~{}, rows={}", h, from, end, result.rows());
       return Optional.of(summary);
     }
 
@@ -126,7 +140,7 @@ public class IcBackfillJob implements AdvisorJob {
     if (flagged > 0) {
       execution.warn("IC 부호가 음인 시그널 " + flagged + "개 (h=" + h + ", flagged) — GET /api/advisor/admin/weights?horizon=" + h + " 에서 검토");
     }
-    log.info("IC 사전 추정 완료: h={}, {}~{}, rows={}, weightSet={}, flagged={}", h, from, end, result[0], id, flagged);
+    log.info("IC 사전 추정 완료: h={}, {}~{}, rows={}, weightSet={}, flagged={}", h, from, end, result.rows(), id, flagged);
     return Optional.of(summary);
   }
 }

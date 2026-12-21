@@ -16,6 +16,7 @@ import kr.hvy.blog.modules.stock.domain.model.SourceFetch;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.RestClient;
 
 /**
@@ -43,17 +44,43 @@ public class TreasuryCsvAdapter implements MacroCsvSource {
     return MacroSource.TREASURY;
   }
 
+  /**
+   * [from, to] 가 걸친 해의 파일을 받아 관측치로 바꾼다. 마지막 해(to 의 연도) 파일이 404 면 새해 첫 게시 전으로 보고 전년도 파일로 대체한다
+   * (전년도를 이미 받았으면 생략) — 이 처리가 없으면 연초 새 연도 파일이 게시되기 전까지 매 실행이 404 로 실패한다. 그 밖의 404·오류는 그대로 던진다.
+   */
   @Override
   public SourceFetch<MacroObservation> fetch(MacroSeriesSpec spec, LocalDate from, LocalDate to) {
     List<MacroObservation> rows = new ArrayList<>();
     int calls = 0;
     for (int year = from.getYear(); year <= to.getYear(); year++) {
-      String url = spec.url().replace(YEAR_PLACEHOLDER, String.valueOf(year));
-      String csv = restClient.get().uri(URI.create(url)).header("User-Agent", properties.getUserAgent()).retrieve().body(String.class);
-      calls++;
+      String csv;
+      try {
+        csv = download(spec, year);
+        calls++;
+      } catch (HttpClientErrorException.NotFound e) {
+        calls++;
+        if (year != to.getYear()) {
+          throw e;
+        }
+        if (year - 1 >= from.getYear()) {
+          log.warn("재무부 CSV {}년 파일 없음(404) — 새해 게시 전으로 보고 이미 받은 {}년 파일만 사용", year, year - 1);
+          continue;
+        }
+        log.warn("재무부 CSV {}년 파일 없음(404) — 새해 게시 전으로 보고 {}년 파일로 대체", year, year - 1);
+        csv = download(spec, year - 1);
+        calls++;
+      }
       rows.addAll(parse(csv, spec.series(), from, to, properties.getAvailableLagDays()));
     }
     return new SourceFetch<>(rows, calls);
+  }
+
+  /**
+   * 연도 파일 1개를 내려받는다.
+   */
+  private String download(MacroSeriesSpec spec, int year) {
+    String url = spec.url().replace(YEAR_PLACEHOLDER, String.valueOf(year));
+    return restClient.get().uri(URI.create(url)).header("User-Agent", properties.getUserAgent()).retrieve().body(String.class);
   }
 
   /**

@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyMap;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
@@ -86,7 +87,8 @@ class StockCollectOrchestratorTest {
         .trigger(CollectJobType.MASTER, null, TriggerType.API);
 
     assertThat(result.async()).isFalse();
-    verify(runService).finish(eq(7L), eq(CollectStatus.SUCCESS), isNull());
+    verify(runService).close(eq(7L), eq(CollectStatus.SUCCESS), isNull(), anyMap());
+    verify(runService, never()).finish(anyLong(), any(), any());
     verify(runService).addCounters(7L, 10L, 0L, 0L);
   }
 
@@ -103,9 +105,9 @@ class StockCollectOrchestratorTest {
     orchestrator(job, Runnable::run).trigger(CollectJobType.MASTER, null, TriggerType.API);
 
     verify(runService, times(2)).addCounters(7L, 10L, 0L, 0L); // 최종 flush + 즉시 재시도
-    verify(runService).finish(eq(7L), eq(CollectStatus.PARTIAL), contains("STEP:FLUSH"));
-    verify(runService, never()).finish(eq(7L), eq(CollectStatus.FAILED), any());
-    verify(runService).updateMetadata(eq(7L), argThat(metadata -> metadata.containsKey("flushFailures")));
+    verify(runService).close(eq(7L), eq(CollectStatus.PARTIAL), contains("STEP:FLUSH"),
+        argThat(metadata -> metadata.containsKey("flushFailures")));
+    verify(runService, never()).close(eq(7L), eq(CollectStatus.FAILED), any(), any());
   }
 
   @Test
@@ -116,13 +118,13 @@ class StockCollectOrchestratorTest {
       exec.recordFailure("005930", "EGW00201");
     });
     orchestrator(partial, Runnable::run).trigger(CollectJobType.MASTER, null, TriggerType.SCHEDULER);
-    verify(runService).finish(eq(7L), eq(CollectStatus.PARTIAL), any(String.class));
+    verify(runService).close(eq(7L), eq(CollectStatus.PARTIAL), any(String.class), anyMap());
 
     CollectJob failing = job(CollectJobType.MASTER, exec -> {
       throw new IllegalStateException("파일 손상");
     });
     orchestrator(failing, Runnable::run).trigger(CollectJobType.MASTER, null, TriggerType.SCHEDULER);
-    verify(runService).finish(eq(7L), eq(CollectStatus.FAILED), eq("java.lang.IllegalStateException: 파일 손상"));
+    verify(runService).close(eq(7L), eq(CollectStatus.FAILED), eq("java.lang.IllegalStateException: 파일 손상"), anyMap());
   }
 
   @Test
@@ -141,6 +143,7 @@ class StockCollectOrchestratorTest {
     assertThat(result.run().getStatus()).isEqualTo(CollectStatus.RUNNING);
     assertThat(submitted).hasSize(1);
     verify(runService, never()).finish(anyLong(), any(), any());
+    verify(runService, never()).close(anyLong(), any(), any(), any());
   }
 
   @Test
@@ -244,17 +247,19 @@ class StockCollectOrchestratorTest {
   }
 
   @Test
-  @DisplayName("취소된 run 은 finish 를 호출하지 않는다 (CANCELED 보호)")
-  void canceledRunIsNotFinished() {
+  @DisplayName("관리자가 취소한 run 은 CANCELED 로 기록을 요청하고(이미 CANCELED 라 CollectRunService 는 메타만 바꾼다) 결과 알림을 보내지 않는다")
+  void canceledRunKeepsCanceledAndSavesMetadata() {
     when(runService.isCancelRequested(7L)).thenReturn(true);
     CollectJob job = job(CollectJobType.MASTER, exec -> {
       assertThat(exec.isCancelRequested()).isTrue();
+      exec.recordFailure("005930", "중단");
     });
 
     orchestrator(job, Runnable::run).trigger(CollectJobType.MASTER, null, TriggerType.API);
 
+    verify(runService).close(eq(7L), eq(CollectStatus.CANCELED), eq("관리자 취소 요청"), anyMap());
     verify(runService, never()).finish(anyLong(), any(), any());
-    verify(runService).updateMetadata(eq(7L), any());
+    verify(notify, never()).sendMessage(any(NotifyRequest.class));
   }
 
   @Test
@@ -271,7 +276,7 @@ class StockCollectOrchestratorTest {
         .trigger(CollectJobType.MASTER, null, TriggerType.SCHEDULER, 99L);
 
     assertThat(result.async()).isFalse();
-    verify(runService).finish(eq(7L), eq(CollectStatus.CANCELED), any(String.class));
+    verify(runService).close(eq(7L), eq(CollectStatus.CANCELED), contains("상위 run 99"), anyMap());
   }
 
   @Test
@@ -284,5 +289,128 @@ class StockCollectOrchestratorTest {
     assertThatThrownBy(() -> orchestrator(job, Runnable::run).trigger(CollectJobType.DERIVED_REFRESH, null, TriggerType.API))
         .isInstanceOf(CollectAlreadyRunningException.class)
         .extracting("runningRunId").isEqualTo(63L);
+  }
+
+  @Test
+  @DisplayName("본문이 Error 를 던져도 FAILED 로 기록·알린 뒤 Error 를 다시 던진다 — 2026-12 이전엔 Exception 만 잡아 RUNNING 으로 남았다")
+  void errorIsRecordedThenRethrown() {
+    CollectJob job = job(CollectJobType.MASTER, exec -> {
+      throw new StackOverflowError("깊은 재귀");
+    });
+
+    assertThatThrownBy(() -> orchestrator(job, Runnable::run).trigger(CollectJobType.MASTER, null, TriggerType.SCHEDULER))
+        .isInstanceOf(StackOverflowError.class);
+
+    verify(runService).close(eq(7L), eq(CollectStatus.FAILED), contains("StackOverflowError"), anyMap());
+    ArgumentCaptor<NotifyRequest> captor = ArgumentCaptor.forClass(NotifyRequest.class);
+    verify(notify).sendMessage(captor.capture());
+    assertThat(captor.getValue().getMessage()).contains("[주식 수집 실패]").contains("StackOverflowError");
+  }
+
+  @Test
+  @DisplayName("종료 기록(상태+메타)이 DB 순단으로 실패하면 메타 없이 상태만 1회 재시도하고, 그 뒤 메타를 한 번 더 시도한다")
+  void closeFailureRetriesFinishOnce() {
+    doThrow(new DataAccessResourceFailureException("db blip"))
+        .when(runService).close(eq(7L), any(), any(), any());
+    CollectJob job = job(CollectJobType.MASTER, exec -> {
+      throw new IllegalStateException("본문 실패");
+    });
+
+    orchestrator(job, Runnable::run).trigger(CollectJobType.MASTER, null, TriggerType.SCHEDULER);
+
+    verify(runService).close(eq(7L), eq(CollectStatus.FAILED), any(), anyMap());
+    verify(runService, times(1)).finish(eq(7L), eq(CollectStatus.FAILED), eq("java.lang.IllegalStateException: 본문 실패"));
+    verify(runService).updateMetadata(eq(7L), anyMap());
+  }
+
+  @Test
+  @DisplayName("재시도까지 실패하면 예외를 던지지 않고 RUNNING 잔류를 #hvy-error 로 알린다(취소 API 안내 포함)")
+  void finishRetryFailureAlertsWithoutThrowing() {
+    doThrow(new DataAccessResourceFailureException("db down"))
+        .when(runService).close(eq(7L), any(), any(), any());
+    doThrow(new DataAccessResourceFailureException("db down"))
+        .when(runService).finish(eq(7L), any(), any());
+    when(runService.get(7L)).thenThrow(new DataAccessResourceFailureException("db down"));
+    CollectJob job = job(CollectJobType.MASTER, exec -> exec.targetDone());
+
+    orchestrator(job, Runnable::run).execute(job, new CollectExecution(run, BackfillRequest.empty(), runService));
+
+    verify(runService, times(1)).finish(eq(7L), eq(CollectStatus.SUCCESS), isNull());
+    verify(runService, never()).updateMetadata(anyLong(), any());
+    ArgumentCaptor<NotifyRequest> captor = ArgumentCaptor.forClass(NotifyRequest.class);
+    verify(notify).sendMessage(captor.capture());
+    assertThat(captor.getValue().getChannel()).isEqualTo(SlackChannel.ERROR.getChannel());
+    assertThat(captor.getValue().getMessage()).contains("종료 기록 실패").contains("RUNNING").contains("runs/7/cancel");
+  }
+
+  @Test
+  @DisplayName("종료 시점 취소 확인이 DB 오류로 실패해도 취소 아님으로 보고 정상 종료 기록을 한다")
+  void cancelCheckFailureIsNotCancel() {
+    when(runService.isCancelRequested(7L)).thenThrow(new DataAccessResourceFailureException("db blip"));
+    CollectJob job = job(CollectJobType.MASTER, exec -> exec.targetDone());
+
+    orchestrator(job, Runnable::run).trigger(CollectJobType.MASTER, null, TriggerType.API);
+
+    verify(runService).close(eq(7L), eq(CollectStatus.SUCCESS), isNull(), anyMap());
+  }
+
+  @Test
+  @DisplayName("run.target_date 는 잡이 정한 대상일을 쓴다(DAILY 는 요청 endDate 를 기준일로 재정의)")
+  void targetDateComesFromJob() {
+    java.time.LocalDate base = java.time.LocalDate.of(2026, 12, 18);
+    CollectJob job = new CollectJob() {
+      @Override
+      public CollectJobType jobType() {
+        return CollectJobType.DAILY;
+      }
+
+      @Override
+      public void execute(CollectExecution execution) {
+      }
+
+      @Override
+      public java.time.LocalDate targetDate(BackfillRequest request) {
+        return request.endDate();
+      }
+    };
+    BackfillRequest request = new BackfillRequest(null, base, null, null, null, null, null, null);
+
+    orchestrator(job, Runnable::run).trigger(CollectJobType.DAILY, request, TriggerType.API);
+
+    verify(runService).start(eq(CollectJobType.DAILY), eq(TriggerType.API), eq(base), isNull(), eq(base), anyMap());
+  }
+
+  @Test
+  @DisplayName("종료 상태 판정(decideStatus)이 RuntimeException 을 던져도 FAILED 로 한 번 기록하고 실패 알림을 보내며 호출자에게 던지지 않는다")
+  void statusDecisionFailureStillRecordsFailed() {
+    CollectNotifier failingNotifier = org.mockito.Mockito.spy(new CollectNotifier(Optional.of(notify)));
+    org.mockito.Mockito.doThrow(new IllegalStateException("판정 버그")).when(failingNotifier).decideStatus(any());
+    CollectJob job = job(CollectJobType.MASTER, exec -> exec.targetDone());
+    StockCollectOrchestrator orchestrator = new StockCollectOrchestrator(List.of(job), runService, failingNotifier, properties, Runnable::run);
+
+    orchestrator.trigger(CollectJobType.MASTER, null, TriggerType.SCHEDULER);
+
+    verify(runService, times(1)).close(eq(7L), eq(CollectStatus.FAILED), contains("종료 처리 실패: java.lang.IllegalStateException: 판정 버그"),
+        anyMap());
+    ArgumentCaptor<NotifyRequest> captor = ArgumentCaptor.forClass(NotifyRequest.class);
+    verify(notify).sendMessage(captor.capture());
+    assertThat(captor.getValue().getMessage()).contains("[주식 수집 실패]").contains("판정 버그");
+  }
+
+  @Test
+  @DisplayName("최종 flush 가 Error 를 던져도 FAILED 로 한 번 기록한 뒤 그 Error 를 다시 던진다(RUNNING 잔류 없음)")
+  void flushErrorStillRecordsFailedThenRethrows() {
+    doThrow(new AssertionError("flush 중 Error")).when(runService).addCounters(eq(7L), anyLong(), anyLong(), anyLong());
+    CollectJob job = job(CollectJobType.MASTER, exec -> {
+      exec.addRows(3);   // 반영할 값이 있어야 최종 flush 가 addCounters 를 부른다
+      exec.targetDone();
+    });
+
+    assertThatThrownBy(() -> orchestrator(job, Runnable::run).trigger(CollectJobType.MASTER, null, TriggerType.SCHEDULER))
+        .isInstanceOf(AssertionError.class).hasMessage("flush 중 Error");
+
+    verify(runService, times(1)).close(eq(7L), eq(CollectStatus.FAILED), contains("종료 처리 실패: java.lang.AssertionError: flush 중 Error"),
+        anyMap());
+    verify(runService, never()).close(eq(7L), eq(CollectStatus.SUCCESS), any(), any());
   }
 }

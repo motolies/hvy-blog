@@ -75,6 +75,7 @@ class AdviseJobTest {
   private final ObjectProvider<NewsFeatureService> newsProvider = mock(ObjectProvider.class);
   private final NewsFeatureService newsFeatures = mock(NewsFeatureService.class);
   private final RecentOutcomesService recentOutcomes = mock(RecentOutcomesService.class);
+  private final RecordingTransactionManager tx = new RecordingTransactionManager();
   private final LocalDate base = LocalDate.of(2026, 9, 11);
   private final AtomicInteger llmCalls = new AtomicInteger();
   /** 후보 T00~T02 를 고르고 T00 은 입력 특징(r20=0.012345)을 허용오차 안에서 인용. 매수 전용(advice-v9) 스키마라 direction 이 없다 */
@@ -111,7 +112,7 @@ class AdviseJobTest {
     };
     job = new AdviseJob(properties, gate, icService, marketFeatures, screening, weightSets, new AdvicePromptBuilder(properties), new PromptResources(),
         new MarketJudgeClient(ChatClient.create(stub), "judge-x"), adviceWriter, promptInputs, lessons, notifier, hookProvider, newsProvider,
-        recentOutcomes);
+        recentOutcomes, tx);
     // 기존 흐름 단언(헤더 수·advice id 순서)은 BROAD 섀도 없이 본다 — 기본값 KOSPI200 의 BROAD 섀도는 kospi200AddsBroadShadow 가 따로 본다
     properties.setPickUniverse(PickUniverse.ALL);
     when(hookProvider.getIfAvailable()).thenReturn(null);
@@ -196,6 +197,72 @@ class AdviseJobTest {
     assertThat(execution.metadata("skip.NOTES")).isEqualTo("확정 노트 < " + properties.getNote().getMinFinalized());
     assertThat(execution.metadata("skip.SHADOW_NOMEM")).isEqualTo("메모리 미주입");
     assertThat(execution.metadata("memory")).isNull();
+  }
+
+  @Test
+  @DisplayName("발행 실패(Slack 거부·예외): 판단은 저장된 채 run 이 PARTIAL 이 된다(→ #hvy-notify) — published_at 은 찍지 않는다")
+  void publishFailureMarksPartial() {
+    when(notifier.publish(any())).thenReturn(false);
+    AdvisorExecution execution = execution();
+    job.execute(execution);
+
+    assertThat(execution.decideStatus()).isEqualTo(AdvisorStatus.PARTIAL);
+    assertThat(execution.warnings()).anyMatch(w -> w.contains("Slack 발행 실패") && w.contains("843"));
+    assertThat(execution.steps()).filteredOn(s -> s.name().equals("PUBLISH")).extracting(AdvisorExecution.StepResult::status).containsExactly("OK");
+    verify(adviceWriter, never()).markPublished(anyLong(), any());
+  }
+
+  @Test
+  @DisplayName("SAVE: LIVE 헤더·후보·픽·입력 스냅샷이 한 트랜잭션 안에서 쓰이고 커밋된다 — 정량 섀도·발행은 그 밖이다")
+  void saveRunsInOneTransaction() {
+    List<Boolean> headerInTx = new java.util.ArrayList<>();
+    AtomicInteger headerIds = new AtomicInteger(842);
+    when(adviceWriter.insertHeader(any())).thenAnswer(inv -> {
+      headerInTx.add(tx.active);
+      return (long) headerIds.getAndIncrement();
+    });
+    List<Boolean> publishInTx = new java.util.ArrayList<>();
+    when(notifier.publish(any())).thenAnswer(inv -> publishInTx.add(tx.active));
+
+    job.execute(execution());
+
+    assertThat(headerInTx).as("QUANT_TOPN 섀도는 밖, LIVE 는 안").containsExactly(false, true);
+    assertThat(publishInTx).as("Slack 발행은 커밋 뒤").containsExactly(false);
+    assertThat(tx.begun).isEqualTo(1);
+    assertThat(tx.committed).isEqualTo(1);
+    assertThat(tx.rolledBack).isZero();
+  }
+
+  @Test
+  @DisplayName("회귀: SAVE 도중 픽 저장이 실패하면 트랜잭션을 롤백하고(헤더만 남지 않는다) 잡이 FAILED 로 끝나며 발행하지 않는다")
+  void saveFailureRollsBackWholeSave() {
+    when(adviceWriter.insertPicks(eq(843L), any())).thenThrow(new IllegalStateException("픽 저장 실패"));
+    AdvisorExecution execution = execution();
+
+    org.assertj.core.api.Assertions.assertThatThrownBy(() -> job.execute(execution)).isInstanceOf(IllegalStateException.class).hasMessage("픽 저장 실패");
+
+    assertThat(tx.begun).isEqualTo(1);
+    assertThat(tx.rolledBack).isEqualTo(1);
+    assertThat(tx.committed).isZero();
+    verify(promptInputs, never()).upsert(any());
+    verify(notifier, never()).publish(any());
+    assertThat(execution.steps()).filteredOn(s -> s.name().equals("SAVE")).extracting(AdvisorExecution.StepResult::status).containsExactly("FAILED");
+  }
+
+  @Test
+  @DisplayName("SAVE 가 부르는 writer 메서드는 전부 REQUIRED(기본) 전파라 바깥 TransactionTemplate 트랜잭션에 합류한다 — REQUIRES_NEW 면 묶이지 않는다")
+  void saveWritersJoinOuterTransaction() throws Exception {
+    List<java.lang.reflect.Method> writers = List.of(
+        AdviceWriter.class.getMethod("insertHeader", AdviceHeader.class),
+        AdviceWriter.class.getMethod("insertCandidates", long.class, List.class),
+        AdviceWriter.class.getMethod("insertPicks", long.class, List.class),
+        PromptInputWriter.class.getMethod("upsert", kr.hvy.blog.modules.advisor.domain.model.PromptInputRow.class),
+        LessonRepository.class.getMethod("addApplied", long.class, int.class));
+    for (java.lang.reflect.Method method : writers) {
+      org.springframework.transaction.annotation.Transactional annotation = method.getAnnotation(org.springframework.transaction.annotation.Transactional.class);
+      assertThat(annotation).as(method.getName()).isNotNull();
+      assertThat(annotation.propagation()).as(method.getName()).isEqualTo(org.springframework.transaction.annotation.Propagation.REQUIRED);
+    }
   }
 
   @Test

@@ -59,6 +59,8 @@ public class WeeklyReviewJob implements AdvisorJob {
   static final int MEMORY_COMPARE_LIMIT = 60;
   /** 판단 주체(공급자·모델)를 알 수 없을 때의 라벨 */
   static final String UNKNOWN_JUDGE = "미상";
+  /** 교훈 절에 싣는 LLM 문장 1줄의 상한(자) — 교훈 절 최대 6줄이 Slack 섹션 3000자 안에 들어오게 */
+  static final int LESSON_LINE_MAX = 300;
 
   private final AdvisorProperties properties;
   private final ScoreJob scoreJob;
@@ -145,9 +147,12 @@ public class WeeklyReviewJob implements AdvisorJob {
         lessonLines.add(String.format("셀 %d개 검토 · 제안 %d · 활성 +%d · 후보 +%d · 거부 %d · 폐기 %d", cells.size(),
             r.value().proposals() == null ? 0 : r.value().proposals().size(), applied.activated().size(), applied.candidates().size(),
             applied.rejected().size(), retired.size()));
-        applied.rejected().stream().limit(3).forEach(reason -> lessonLines.add("거부: " + reason));
+        // LLM 이 만든 문장(nullResults, 거부 사유에 섞인 condition·scope)은 길이·제어문자를 정리해 싣는다 — Slack 섹션 3000자 상한
+        Map<String, Object> textStats = new LinkedHashMap<>();
+        applied.rejected().stream().limit(3).forEach(reason -> lessonLines.add("거부: " + AdviceGuard.sanitize(reason, LESSON_LINE_MAX, textStats)));
         if (r.value().nullResults() != null) {
-          r.value().nullResults().stream().limit(2).forEach(s -> lessonLines.add("유의하지 않음: " + s));
+          r.value().nullResults().stream().filter(s -> s != null && !s.isBlank()).limit(2)
+              .forEach(s -> lessonLines.add("유의하지 않음: " + AdviceGuard.sanitize(s, LESSON_LINE_MAX, textStats)));
         }
         Map<String, Object> meta = new LinkedHashMap<>();
         meta.put("activated", applied.activated());
@@ -200,16 +205,20 @@ public class WeeklyReviewJob implements AdvisorJob {
     });
     // 메모리 점검(note-v1, 격리): LIVE vs NOMEM 행동 차이 + 확정 지연 노트 — KPI 블록에 2줄
     steps.run("MEMORY", () -> memoryLines(execution, today, kpiLines));
+    // 보정 표(격리): 집계 예외가 잡 전체를 FAILED 로 만들지 않게 단계로 감싼다 — 실패하면 보정 절 없이 보고한다
     List<String> calibrationLines = new ArrayList<>();
-    for (AdvisorKpiService.CalibrationRow c : kpi.calibration(from, today)) {
-      calibrationLines.add(String.format("확신 %.2f: n=%d 실현 승률 %.0f%%", c.conviction(), c.n(), pct(c.hitRate())));
-    }
+    steps.run("CALIBRATION", () -> {
+      for (AdvisorKpiService.CalibrationRow c : kpi.calibration(from, today)) {
+        calibrationLines.add(String.format("확신 %.2f: n=%d 실현 승률 %.0f%%", c.conviction(), c.n(), pct(c.hitRate())));
+      }
+    });
     steps.run("REPORT", () -> {
       WeeklyReviewMessage message = WeeklyReviewMessage.builder().periodLabel(from + " ~ " + today).kpiLines(kpiLines)
           .icLines(icLines.subList(0, Math.min(6, icLines.size()))).weightLines(weightLines).calibrationLines(calibrationLines)
           .lessonLines(lessonLines).reproducibilityLines(reproLines).warnings(warnings).runId(execution.runId()).build();
       if (!notifier.publish(message)) {
-        execution.warn("주간 보고 Slack 발행 실패");
+        // 보고가 안 나갔으면 사람이 알아야 한다 — PARTIAL 로 닫아 #hvy-notify 로 올린다
+        execution.markPartial("주간 보고 Slack 발행 실패");
       }
     });
 
@@ -320,6 +329,15 @@ public class WeeklyReviewJob implements AdvisorJob {
           });
         }
       }
+    }
+    if (tickers.isEmpty()) {
+      // 후보 티커 enum 이 비면 공급자가 스키마를 400 으로 거부한다 — 호출하지 않고 사유를 남긴다(동결 페이로드 형식이 바뀐 경우 등)
+      String reason = "동결 입력(run=" + latest.get().runId() + ")에서 후보 티커를 읽지 못해 재현성 측정을 건너뜀";
+      lines.add(reason);
+      warnings.add(reason);
+      execution.putMetadata("skip.REPRO", reason);
+      log.warn("{} — candidates.rows 형식 확인 필요: runId={}", reason, execution.runId());
+      return;
     }
     // advice-v4: 동결 페이로드의 news 블록 id 도 스키마 enum 에 넣어야 strict 불일치로 재실행이 깨지지 않는다
     List<String> newsIds = newsIdsOf(payload);

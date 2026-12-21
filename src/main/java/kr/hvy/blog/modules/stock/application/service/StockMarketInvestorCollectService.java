@@ -94,7 +94,8 @@ public class StockMarketInvestorCollectService implements CollectJob {
   }
 
   /**
-   * 시장 1개를 커서 이하 최근 영업일부터 targetStart 까지 역순으로 받는다.
+   * 시장 1개를 커서 이하 최근 영업일부터 targetStart 까지 역순으로 받는다. 응답의 최소 일자가 요청 기준일보다 뒤라 커서가 전진하지 않으면
+   * 같은 날을 끝없이 부르지 않도록 그 시장을 실패(FAILED + 부분 실패 기록)로 멈춘다.
    */
   private void backfillOne(CollectExecution execution, StockCollectCheckpoint checkpoint, MarketType market,
       TreeSet<LocalDate> tradingDays, LocalDate targetStart) {
@@ -128,7 +129,12 @@ public class StockMarketInvestorCollectService implements CollectJob {
         rows += investorWriter.upsert(mapped);
         LocalDate min = mapped.stream().map(MarketInvestorRow::tradeDate).min(LocalDate::compareTo).orElseThrow();
         LocalDate max = mapped.stream().map(MarketInvestorRow::tradeDate).max(LocalDate::compareTo).orElseThrow();
-        cursor = min.minusDays(1);
+        LocalDate next = min.minusDays(1);
+        if (!next.isBefore(day)) {
+          // 응답이 요청 기준일보다 뒤 날짜만 줬다(기준일 무시·응답 형식 변경) — 커서가 전진하지 않아 같은 날을 무한히 부르게 되므로 멈추고 실패로 남긴다
+          throw new IllegalStateException(String.format("커서 미전진: 기준일 %s 요청에 최소 일자 %s 응답 (calls=%d) — 같은 날을 반복 호출하지 않도록 중단", day, min, calls));
+        }
+        cursor = next;
         cp.advance(cursor, min, max);
         checkpointService.save(cp);
       }

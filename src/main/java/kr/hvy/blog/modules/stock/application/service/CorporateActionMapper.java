@@ -43,7 +43,11 @@ public final class CorporateActionMapper {
     return result;
   }
 
-  private static CorporateActionRow mapOne(KsdInfoKind kind, Map<String, String> row) {
+  /**
+   * ksdinfo 응답 1행 → 기업행사 행. 종목코드·효력일이 없으면 null. 숫자 칸이 비숫자면 예외(NumberFormatException)를 그대로 던지므로
+   * 호출자가 행 단위로 격리한다({@link CorporateActionCollectService}).
+   */
+  static CorporateActionRow mapOne(KsdInfoKind kind, Map<String, String> row) {
     String ticker = normalizeTicker(row.get("sht_cd"));
     if (ticker == null) {
       return null;

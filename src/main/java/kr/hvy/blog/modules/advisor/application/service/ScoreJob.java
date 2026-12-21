@@ -80,46 +80,66 @@ public class ScoreJob implements AdvisorJob, AdviseJob.ScoreHook {
     Map<String, Object> summary = new LinkedHashMap<>();
     int provisional = 0;
     int confirmed = 0;
+    int failed = 0;
     int notesFinalized = 0;
     Set<Long> noteHandled = new java.util.HashSet<>();
 
-    // ① 잠정: 호라이즌마다 그 호라이즌으로 채점하는 종류의 미채점 판단. DAILY 결정 호라이즌이 저장되면 그 판단의 12:00 노트를 확정한다(격리)
+    // ① 잠정: 호라이즌마다 그 호라이즌으로 채점하는 종류의 미채점 판단. DAILY 결정 호라이즌이 저장되면 그 판단의 12:00 노트를 확정한다(격리).
+    //    판단 1건의 실패는 그 판단만 SCORE:<id> 부분 실패로 남기고 다음 판단으로 간다 — 한 건이 이후 채점·노트 확정·스코어보드를 매일 막지 않게
     for (Map.Entry<Integer, List<AdviceKind>> entry : plan.entrySet()) {
       int h = entry.getKey();
       for (AdviceHeader advice : unscored(h, entry.getValue())) {
-        Optional<AdviceScoringService.Outcome> outcome = scoring.score(advice, h, ScoreStage.PROVISIONAL);
-        if (outcome.isPresent()) {
-          provisional++;
-          if (h == properties.getHorizonDays()) {
-            notesFinalized += finalizeNotes(execution, advice);
-            noteHandled.add(advice.adviceId());
+        throwIfCanceled(execution);
+        try {
+          Optional<AdviceScoringService.Outcome> outcome = scoring.score(advice, h, ScoreStage.PROVISIONAL);
+          if (outcome.isPresent()) {
+            provisional++;
+            if (h == properties.getHorizonDays()) {
+              notesFinalized += finalizeNotes(execution, advice);
+              noteHandled.add(advice.adviceId());
+            }
           }
+        } catch (AdvisorCanceledException e) {
+          throw e;
+        } catch (RuntimeException e) {
+          failed++;
+          recordScoreFailure(execution, advice.adviceId(), h, ScoreStage.PROVISIONAL, e);
         }
       }
     }
     // ①-b 확정 누락 보충(격리): 이전 run 에서 확정이 실패해 OPEN 으로 남은 노트를 h=5 채점이 있으면 확정한다 — 이 훅은 ADVISE·WEEKLY·SCORE 어느 run 에서도 돈다
     int notesSwept = sweepOpenNotes(execution, noteHandled);
-    // ② 확정: 마지막 WEEKLY 성공 이후 재채점
+    // ② 확정: 마지막 WEEKLY 성공 이후 재채점 (판단 단위 격리는 ①과 같다)
     Optional<LocalDate> lastWeekly = lastWeeklySuccess();
     if (lastWeekly.isPresent()) {
       for (Long adviceId : scoreWriter.provisionalAdviceIdsExitedBefore(lastWeekly.get())) {
-        Optional<AdviceHeader> advice = adviceWriter.findById(adviceId);
-        if (advice.isEmpty()) {
-          continue;
-        }
-        for (int h : properties.scoreHorizons(advice.get().adviceKind())) {
-          if (scoring.score(advice.get(), h, ScoreStage.CONFIRMED).isPresent()) {
-            confirmed++;
+        throwIfCanceled(execution);
+        try {
+          Optional<AdviceHeader> advice = adviceWriter.findById(adviceId);
+          if (advice.isEmpty()) {
+            continue;
           }
+          for (int h : properties.scoreHorizons(advice.get().adviceKind())) {
+            if (scoring.score(advice.get(), h, ScoreStage.CONFIRMED).isPresent()) {
+              confirmed++;
+            }
+          }
+        } catch (AdvisorCanceledException e) {
+          throw e;
+        } catch (RuntimeException e) {
+          failed++;
+          recordScoreFailure(execution, adviceId, null, ScoreStage.CONFIRMED, e);
         }
       }
     }
     summary.put("provisional", provisional);
     summary.put("confirmed", confirmed);
+    summary.put("failed", failed);
     summary.put("notesFinalized", notesFinalized);
     summary.put("notesSwept", notesSwept);
     execution.putMetadata("scoring", summary);
-    log.info("채점 실행: base={}, provisional={}, confirmed={}, notesFinalized={}, notesSwept={}", today, provisional, confirmed, notesFinalized, notesSwept);
+    log.info("채점 실행: base={}, provisional={}, confirmed={}, failed={}, notesFinalized={}, notesSwept={}", today, provisional, confirmed, failed,
+        notesFinalized, notesSwept);
 
     // ③ 스코어보드
     LocalDate from = today.minusDays(SCOREBOARD_DAYS);
@@ -130,10 +150,31 @@ public class ScoreJob implements AdvisorJob, AdviseJob.ScoreHook {
   }
 
   /**
+   * 취소가 요청됐으면 SCORE 단계를 빠져나온다 — 판단 단위 격리 catch 가 취소를 삼키지 않도록 루프 경계에서 직접 던진다.
+   */
+  private static void throwIfCanceled(AdvisorExecution execution) {
+    if (execution.isCancelRequested()) {
+      throw new AdvisorCanceledException(execution.runId(), "SCORE");
+    }
+  }
+
+  /**
+   * 판단 1건의 채점 실패를 SCORE:&lt;adviceId&gt; 부분 실패로 남긴다(run 은 PARTIAL). 그 판단은 채점 행이 커밋되지 않았으므로 다음 run 이 다시 집는다.
+   */
+  private static void recordScoreFailure(AdvisorExecution execution, Long adviceId, Integer h, ScoreStage stage, RuntimeException e) {
+    execution.recordFailure("SCORE:" + adviceId, stage + (h == null ? "" : " h=" + h) + " " + e);
+    log.warn("판단 채점 실패(격리, 다음 판단 계속): advice={}, stage={}, h={}", adviceId, stage, h, e);
+  }
+
+  /**
    * 결정 호라이즌 잠정 채점이 저장된 직후 같은 LIVE 판단의 OPEN 노트를 확정한다 — final_excess = 픽의 excess_ret(MISSING 제외), 12:00 초과와 부호가 같으면
    * CONFIRMED 아니면 REFUTED. 격리: 실패해도 채점은 유지되고 run 은 PARTIAL 로 남는다. 섀도 판단·CONFIRMED 재채점 경로에서는 부르지 않는다(노트는 append-only).
    * 12:00 노트는 DAILY LIVE 에만 생기므로(IntradayCheckJob) 다른 종류(M4 부터 채점되는 MORNING)는 조회 없이 0 이다 — MORNING 픽 채점으로 저녁 노트를 확정하면
    * 노트의 "판단 픽" 과 확정값의 판단이 어긋난다. 확정한 노트 수를 돌려준다.
+   * <p>
+   * 결정 호라이즌 채점이 <b>끝났는데</b> 픽의 초과수익이 없으면(MISSING·벤치 결측으로 excess NULL·채점 행 없음) 그 픽 노트는 영원히 확정값이 생기지 않는다 —
+   * 12:00 초과가 없던 행과 같은 규약(상태 OPEN 유지 + finalized_at 만 기록)으로 닫아 확정 대기·OPEN 경보에서 뺀다. 결정 호라이즌 행이 하나도 없으면(아직 채점 전)
+   * 건드리지 않는다.
    */
   int finalizeNotes(AdvisorExecution execution, AdviceHeader advice) {
     if (advice.adviceId() == null || advice.variant() != AdviceVariant.LIVE || advice.adviceKind() != AdviceKind.DAILY) {
@@ -142,12 +183,28 @@ public class ScoreJob implements AdvisorJob, AdviseJob.ScoreHook {
     try {
       Set<String> pickTickers = adviceWriter.picks(advice.adviceId()).stream().map(PickRow::ticker).collect(Collectors.toSet());
       Map<String, Double> finalExcess = new LinkedHashMap<>();
+      boolean decisionScored = false;
       for (CandidateScoreRow s : scoreWriter.candidateScores(advice.adviceId())) {
-        if (s.horizonDays() == properties.getHorizonDays() && s.status() != ScoreStatus.MISSING && s.excessRet() != null && pickTickers.contains(s.ticker())) {
+        if (s.horizonDays() != properties.getHorizonDays()) {
+          continue;
+        }
+        decisionScored = true;
+        if (s.status() != ScoreStatus.MISSING && s.excessRet() != null && pickTickers.contains(s.ticker())) {
           finalExcess.put(s.ticker(), s.excessRet());
         }
       }
-      return finalExcess.isEmpty() ? 0 : notes.finalize(advice.adviceId(), finalExcess, Instant.now());
+      if (!decisionScored) {
+        return 0;
+      }
+      Instant now = Instant.now();
+      int finalized = finalExcess.isEmpty() ? 0 : notes.finalize(advice.adviceId(), finalExcess, now);
+      Set<String> unscorable = new java.util.TreeSet<>(pickTickers);
+      unscorable.removeAll(finalExcess.keySet());
+      int closed = unscorable.isEmpty() ? 0 : notes.closeWithoutExcess(advice.adviceId(), unscorable, now);
+      if (closed > 0) {
+        log.info("픽 노트 확정값 없음(T+5 채점 결측) → OPEN 유지·finalized_at 기록: advice={}, notes={}, tickers={}", advice.adviceId(), closed, unscorable);
+      }
+      return finalized + closed;
     } catch (RuntimeException e) {
       execution.recordFailure("NOTE_FINALIZE:" + advice.adviceId(), e.toString());
       log.warn("픽 노트 확정 실패(격리): advice={}", advice.adviceId(), e);

@@ -19,10 +19,11 @@ import kr.hvy.blog.modules.advisor.domain.model.CandidateScoreRow;
 import kr.hvy.blog.modules.advisor.domain.model.SectorCall;
 import kr.hvy.blog.modules.advisor.domain.model.TrendOutlook;
 import kr.hvy.blog.modules.advisor.repository.jdbc.ScoreWriter;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * 사후 채점. 규약(2026-09-13 설계 검토):
@@ -38,7 +39,6 @@ import org.springframework.stereotype.Service;
  */
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class AdviceScoringService {
 
   private static final String CANDIDATE_SQL = """
@@ -137,6 +137,19 @@ public class AdviceScoringService {
   private final ScoreWriter scoreWriter;
   private final AdvisorProperties properties;
   private final kr.hvy.blog.modules.advisor.repository.jdbc.MorningCheckWriter morningChecks;
+  private final TransactionTemplate transactionTemplate;
+
+  /**
+   * 채점 저장의 트랜잭션 경계는 {@link #score} 가 직접 잡는다(ScoreWriter 의 @Transactional 은 REQUIRED 라 이 경계에 합류한다).
+   */
+  public AdviceScoringService(NamedParameterJdbcTemplate jdbc, ScoreWriter scoreWriter, AdvisorProperties properties,
+      kr.hvy.blog.modules.advisor.repository.jdbc.MorningCheckWriter morningChecks, PlatformTransactionManager transactionManager) {
+    this.jdbc = jdbc;
+    this.scoreWriter = scoreWriter;
+    this.properties = properties;
+    this.morningChecks = morningChecks;
+    this.transactionTemplate = new TransactionTemplate(transactionManager);
+  }
 
   /** 채점 결과 요약 */
   public record Outcome(long adviceId, int horizonDays, int candidates, int scored, int missing, int calls) {
@@ -144,20 +157,26 @@ public class AdviceScoringService {
 
   /**
    * 판단 1건을 지정 호라이즌으로 채점해 저장한다. 청산일이 아직 캘린더에 없으면 empty (미도래).
+   * <p>
+   * 후보·콜 채점을 모두 계산한 뒤 한 트랜잭션으로 저장한다(DB 만, 외부 호출 없음). 미채점 탐색({@link ScoreJob#unscored})은 후보 채점 행의 NOT EXISTS 라
+   * 후보만 커밋되고 콜 계산·저장이 실패하면 그 판단의 콜 채점은 영영 다시 시도되지 않았다 — 지금은 어느 쪽이 실패해도 둘 다 남지 않아 다음 run 이 같은 판단을 다시
+   * 채점한다. 저장은 키 기준 upsert 라 재시도해도 결과가 같다(멱등).
    */
   public Optional<Outcome> score(AdviceHeader advice, int horizonDays, ScoreStage stage) {
     List<CandidateScoreRow> rows = candidateScores(advice, horizonDays, stage);
     if (rows.isEmpty()) {
       return Optional.empty();
     }
-    scoreWriter.upsertCandidateScores(rows);
     List<CallScoreRow> calls = new ArrayList<>(indexScores(advice, horizonDays, stage));
     calls.addAll(sectorScores(advice, horizonDays, stage));
     calls.addAll(trendScores(advice, horizonDays, stage));
     calls.addAll(morningScores(advice, horizonDays, stage));
-    if (!calls.isEmpty()) {
-      scoreWriter.upsertCallScores(calls);
-    }
+    transactionTemplate.executeWithoutResult(status -> {
+      scoreWriter.upsertCandidateScores(rows);
+      if (!calls.isEmpty()) {
+        scoreWriter.upsertCallScores(calls);
+      }
+    });
     int missing = (int) rows.stream().filter(r -> r.status() == ScoreStatus.MISSING).count();
     log.info("채점: advice={} base={} h={} stage={} candidates={} missing={} calls={}", advice.adviceId(), advice.baseDate(), horizonDays, stage,
         rows.size(), missing, calls.size());

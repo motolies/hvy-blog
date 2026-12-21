@@ -169,6 +169,19 @@ class MorningCheckJobTest {
     verify(checkWriter, never()).insert(any());
   }
 
+  @Test
+  @DisplayName("발행 실패면 점검은 저장된 채 run 이 PARTIAL(→ #hvy-notify)이고 published_at 을 찍지 않는다")
+  void publishFailureMarksPartial() {
+    when(notifier.publish(any())).thenReturn(false);
+    AdvisorExecution execution = execution();
+    job.execute(execution);
+
+    verify(checkWriter).insert(any());
+    verify(checkWriter, never()).markPublished(anyLong(), any());
+    assertThat(execution.decideStatus()).isEqualTo(kr.hvy.blog.modules.advisor.domain.code.AdvisorStatus.PARTIAL);
+    assertThat(execution.warnings()).anyMatch(w -> w.contains("아침 점검 Slack 발행 실패 (check=7)"));
+  }
+
   private AdvisorExecution execution() {
     AdvisorRun run = AdvisorRun.builder().runId(31L).jobType(AdvisorJobType.MORNING_CHECK).triggerType(AdvisorTriggerType.SCHEDULER).baseDate(today).build();
     return new AdvisorExecution(run, today, properties);

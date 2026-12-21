@@ -3,6 +3,7 @@ package kr.hvy.blog.modules.stock.application.service;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import kr.hvy.blog.modules.stock.client.KisApiException;
+import kr.hvy.blog.modules.stock.domain.code.KisErrorCode;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -62,6 +63,19 @@ class SystemicFailureGuardTest {
     guard.onFailure(new IllegalStateException("DB 오류"));
 
     assertThat(guard.isOpen()).isFalse();
+  }
+
+  @Test
+  @DisplayName("접근토큰 획득 실패(KisApiClient 가 재시도 불가 + 토큰 코드로 변환)도 성공 없이 쌓이면 연다")
+  void tokenFailuresAreCounted() {
+    SystemicFailureGuard guard = new SystemicFailureGuard(3);
+
+    for (int i = 0; i < 3; i++) {
+      guard.onFailure(new KisApiException("FHKST03010100", null, null, KisErrorCode.TOKEN_ISSUE_FAILED, false, "접근토큰 획득 실패", null));
+    }
+
+    assertThat(guard.isOpen()).isTrue();
+    assertThat(guard.trippedCode()).isEqualTo(KisErrorCode.TOKEN_ISSUE_FAILED);
   }
 
   private static KisApiException business(String msgCd) {

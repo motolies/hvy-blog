@@ -22,7 +22,8 @@ import org.springframework.transaction.annotation.Transactional;
  * 12:00 픽 노트 저장·확정·조회 (tb_advisor_pick_note, note-v1 2026-09-21).
  * <ul>
  *   <li>append-only: 점검 1회 = check 1행 + 노트 N행(UNIQUE(check_id, ticker)). 12:00 관측값을 UPSERT 로 덮어쓰지 않는다</li>
- *   <li>확정({@link #finalize})은 OPEN 행만 1회 — T+5 초과 부호가 12:00 초과 부호와 같으면 CONFIRMED, 다르면 REFUTED. 12:00 초과가 없던 행은 상태를 두고 final_excess 만 적는다</li>
+ *   <li>확정({@link #finalize})은 OPEN 행만 1회 — T+5 초과 부호가 12:00 초과 부호와 같으면 CONFIRMED, 다르면 REFUTED. 12:00 초과가 없던 행은 상태를 두고 final_excess 만 적는다.
+ *       T+5 채점이 결측이라 확정값이 없는 픽은 {@link #closeWithoutExcess} 가 같은 규약(OPEN 유지 + finalized_at 만)으로 닫는다</li>
  *   <li>집계 조회({@link #findFinalized})는 (advice, ticker) 별 noted_at 가장 이른 확정 행 1건 — 정규 12:00 점검이 항상 먼저이고 장외·수동 재실행 노트는 기록으로만 남는다.
  *       finalized_at·noted_at 둘 다 cutoff 이하만 돌려 사후 재실행(?baseDate=)에서 미래 확정이 새지 않게 한다(bitemporal)</li>
  * </ul>
@@ -42,6 +43,9 @@ public class PickNoteRepository {
   private static final String FINALIZE = "UPDATE tb_advisor_pick_note SET final_excess = ?, finalized_at = ?, "
       + "status = CASE WHEN excess_rate IS NULL THEN status "
       + "              WHEN SIGN(excess_rate) = SIGN(CAST(? AS double precision)) THEN 'CONFIRMED' ELSE 'REFUTED' END "
+      + "WHERE advice_id = ? AND ticker = ? AND status = 'OPEN' AND finalized_at IS NULL";
+
+  private static final String CLOSE_WITHOUT_EXCESS = "UPDATE tb_advisor_pick_note SET finalized_at = ? "
       + "WHERE advice_id = ? AND ticker = ? AND status = 'OPEN' AND finalized_at IS NULL";
 
   private final JdbcTemplate jdbc;
@@ -117,6 +121,29 @@ public class PickNoteRepository {
   }
 
   /**
+   * T+5 채점은 끝났지만 확정값(excess)이 없는 픽(MISSING·벤치 결측)의 노트를 닫는다: 12:00 초과가 없던 행과 같은 규약으로 상태는 OPEN 그대로,
+   * final_excess 는 NULL 그대로 두고 finalized_at 만 적는다 — 집계({@link #findFinalized})·확정 대기({@link #countStaleOpen})·보충 대상
+   * ({@link #findAdviceIdsWithOpenNotes})에서 모두 빠진다. 아직 확정 시도가 없는 OPEN 행만 1회 갱신하며(재호출은 0건) 갱신 행 수를 돌려준다.
+   */
+  @Transactional
+  public int closeWithoutExcess(long adviceId, java.util.Collection<String> tickers, Instant now) {
+    List<Object[]> args = new ArrayList<>();
+    for (String ticker : tickers) {
+      if (ticker != null) {
+        args.add(new Object[] {AdvisorJdbc.ts(now), adviceId, ticker});
+      }
+    }
+    if (args.isEmpty()) {
+      return 0;
+    }
+    int total = 0;
+    for (int c : jdbc.batchUpdate(CLOSE_WITHOUT_EXCESS, args)) {
+      total += c == Statement.SUCCESS_NO_INFO ? 1 : Math.max(c, 0);
+    }
+    return total;
+  }
+
+  /**
    * 관리자 조회: 기준일 [from, to](양끝 포함, null 이면 무제한)·상태(null 이면 전부), 최신 점검 순 limit 건.
    */
   public List<PickNoteRow> search(LocalDate from, LocalDate to, PickNoteStatus status, int limit) {
@@ -154,7 +181,7 @@ public class PickNoteRepository {
 
   /**
    * 아직 확정 시도가 없는(status OPEN, finalized_at NULL) 노트를 가진 판단 id — ScoreJob 의 확정 누락 보충(NOTE_SWEEP)이 매 run 훑는다.
-   * 12:00 초과가 없어 OPEN 으로 남은 행은 finalize 가 finalized_at 을 적으므로 여기 다시 나오지 않는다.
+   * 12:00 초과가 없어 OPEN 으로 남은 행은 finalize 가, T+5 채점이 결측인 픽의 행은 closeWithoutExcess 가 finalized_at 을 적으므로 여기 다시 나오지 않는다.
    */
   public List<Long> findAdviceIdsWithOpenNotes() {
     return jdbc.queryForList("SELECT DISTINCT advice_id FROM tb_advisor_pick_note WHERE status = 'OPEN' AND finalized_at IS NULL ORDER BY advice_id",

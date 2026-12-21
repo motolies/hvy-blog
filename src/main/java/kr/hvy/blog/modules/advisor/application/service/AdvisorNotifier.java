@@ -45,9 +45,9 @@ public class AdvisorNotifier {
   }
 
   /**
-   * 잡 본문이 예외로 죽었을 때.
+   * 잡 본문이 예외로 죽었을 때. Error(StackOverflowError·OOM 등)도 받는다 — 오케스트레이터가 Throwable 을 잡아 run 을 닫은 뒤 알린다(2026-12-21).
    */
-  public void afterFailure(AdvisorRun run, AdvisorExecution execution, Exception cause) {
+  public void afterFailure(AdvisorRun run, AdvisorExecution execution, Throwable cause) {
     String text = String.format("[AI 판단 실패] run=%d %s(%s) base=%s%n원인: %s%nLLM 호출 %d회, 토큰 in %d / out %d",
         run.getRunId(), run.getJobType(), run.getJobType().getDesc(), execution.baseDate(), cause,
         execution.llmCalls(), execution.promptTokens(), execution.completionTokens());

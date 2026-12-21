@@ -123,4 +123,37 @@ class StockDailyPipelineJobTest {
     List<Map<String, Object>> steps = (List<Map<String, Object>>) withoutStats.metadataSnapshot().get("steps");
     assertThat(steps.get(6).get("status")).isEqualTo("SKIPPED");
   }
+
+  @Test
+  @DisplayName("요청 endDate 가 기준일이다: 휴장일 판정·VALIDATE 가 그 날짜를 쓰고, VALUATION 은 스냅샷 규칙이 거부하면 사유와 함께 SKIPPED")
+  @SuppressWarnings("unchecked")
+  void usesRequestedBaseDateAndSkipsValuationWhenNotAllowed() {
+    LocalDate yesterday = kr.hvy.blog.modules.stock.domain.model.MarketClock.today().minusDays(1);
+    when(calendar.isTradingDay(yesterday)).thenReturn(true);
+    when(valuation.snapshotSkipReason(yesterday)).thenReturn(java.util.Optional.of("기준일 " + yesterday + " 이 오늘이 아니라"));
+    CollectExecution exec = execution(new BackfillRequest(null, yesterday, null, null, null, null, null, null));
+
+    job.execute(exec);
+
+    verify(calendar).isTradingDay(yesterday);
+    verify(validation).validate(exec, yesterday);
+    verify(valuation, never()).collectSnapshot(any(), anyList(), any(LocalDate.class));
+    List<Map<String, Object>> steps = (List<Map<String, Object>>) exec.metadataSnapshot().get("steps");
+    assertThat(steps.get(2)).containsEntry("step", "VALUATION").containsEntry("status", "SKIPPED");
+    assertThat((String) steps.get(2).get("reason")).contains("오늘이 아니라");
+    assertThat(exec.metadataSnapshot()).containsEntry("baseDate", yesterday.toString());
+    verify(derived).refreshAll(exec);
+  }
+
+  @Test
+  @DisplayName("run.target_date: endDate 가 있으면 그 날짜, 없으면 오늘, 미래 날짜는 run 생성 전 400(CollectRequestException)")
+  void targetDateFollowsBaseDate() {
+    LocalDate today = kr.hvy.blog.modules.stock.domain.model.MarketClock.today();
+    LocalDate past = today.minusDays(3);
+    assertThat(job.targetDate(new BackfillRequest(null, past, null, null, null, null, null, null))).isEqualTo(past);
+    assertThat(job.targetDate(BackfillRequest.empty())).isEqualTo(today);
+    org.assertj.core.api.Assertions.assertThatThrownBy(
+            () -> job.targetDate(new BackfillRequest(null, today.plusDays(1), null, null, null, null, null, null)))
+        .isInstanceOf(CollectRequestException.class).hasMessageContaining("이후");
+  }
 }

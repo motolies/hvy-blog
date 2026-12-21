@@ -47,7 +47,8 @@ class StockInfoCollectServiceTest {
     StockMaster master = master("005930", "삼성전자");
     when(masterRepository.findById("005930")).thenReturn(Optional.of(master));
 
-    int applied = service.apply(List.of(fetched("005930", output("00000A005930", "KR7005930003", "19750611", "", ""))));
+    int applied = service.apply(List.of(fetched("005930", output("00000A005930", "KR7005930003", "19750611", "", ""))),
+        execution(List.of("005930")));
 
     assertThat(applied).isEqualTo(1);
     assertThat(master.getListingDate()).isEqualTo(LocalDate.of(1975, 6, 11));
@@ -62,7 +63,7 @@ class StockInfoCollectServiceTest {
     when(masterRepository.findById("082640")).thenReturn(Optional.empty());
 
     int applied = service.apply(List.of(fetched("082640",
-        output("00000A082640", "KR7082640004", "20091008", "", "20260831"))));
+        output("00000A082640", "KR7082640004", "20091008", "", "20260831"))), execution(List.of("082640")));
 
     assertThat(applied).isEqualTo(1);
     ArgumentCaptor<StockMaster> saved = ArgumentCaptor.forClass(StockMaster.class);
@@ -82,10 +83,31 @@ class StockInfoCollectServiceTest {
   void apply_skipsUnknownTickerWithoutDelisting() {
     when(masterRepository.findById("999999")).thenReturn(Optional.empty());
 
-    int applied = service.apply(List.of(fetched("999999", output("00000A999999", "KR7999999009", "20200101", "", ""))));
+    int applied = service.apply(List.of(fetched("999999", output("00000A999999", "KR7999999009", "20200101", "", ""))),
+        execution(List.of("999999")));
 
     assertThat(applied).isZero();
     verify(masterRepository, never()).save(any());
+  }
+
+  @Test
+  @DisplayName("이름이 빈 미지 상폐 종목은 그 행만 건너뛰고 실패로 기록하며 같은 묶음의 다른 종목은 반영한다 — NOT NULL 위반으로 전체 롤백되던 결함")
+  void apply_skipsNamelessRowAndKeepsOthers() {
+    when(masterRepository.findById(any())).thenReturn(Optional.empty());
+    CollectExecution execution = execution(List.of("082640", "123450"));
+    KisStockInfoResponse.Output nameless = new KisStockInfoResponse.Output("00000A123450", " ", "", "STK", "ST", "KR7123450001",
+        "20100101", "", "20260901", "N", "002", "", "", "", "", "", "1000", "5000", "1231", "N", "N");
+
+    int applied = service.apply(List.of(fetched("123450", nameless),
+        fetched("082640", output("00000A082640", "KR7082640004", "20091008", "", "20260831"))), execution);
+
+    assertThat(applied).isEqualTo(1);
+    ArgumentCaptor<StockMaster> saved = ArgumentCaptor.forClass(StockMaster.class);
+    verify(masterRepository).save(saved.capture());
+    assertThat(saved.getValue().getTicker()).isEqualTo("082640");
+    assertThat(execution.failureCount()).isEqualTo(1);
+    assertThat(execution.failures().getFirst().target()).isEqualTo("123450");
+    assertThat(execution.failures().getFirst().message()).contains("종목명");
   }
 
   @Test

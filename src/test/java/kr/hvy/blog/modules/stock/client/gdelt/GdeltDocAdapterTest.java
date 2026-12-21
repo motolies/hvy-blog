@@ -73,4 +73,55 @@ class GdeltDocAdapterTest {
     assertThat(GdeltDocAdapter.seen("20260918T233000Z")).isEqualTo(Instant.parse("2026-09-18T23:30:00Z"));
     assertThat(GdeltDocAdapter.seen("2026-09-18")).isNull();
   }
+
+  /** 스로틀 0ms 로 MockRestServiceServer 에 묶은 어댑터 */
+  private static GdeltDocAdapter adapter(org.springframework.web.client.RestClient.Builder builder) {
+    kr.hvy.blog.modules.stock.client.GdeltProperties properties = new kr.hvy.blog.modules.stock.client.GdeltProperties();
+    properties.setMinIntervalMs(0L);
+    properties.setRetryBackoffMs(0L);
+    return new GdeltDocAdapter(builder.build(), properties);
+  }
+
+  private static final kr.hvy.blog.modules.stock.domain.model.EventTheme THEME =
+      new kr.hvy.blog.modules.stock.domain.model.EventTheme("KR_GEO", "한반도", "\"North Korea\"");
+  private static final String TIMELINE = """
+      {"timeline": [ { "series": "Article Count", "data": [ { "date": "20261218T000000Z", "value": 7, "norm": 100 } ] } ]}
+      """;
+
+  @Test
+  @DisplayName("200 인데 JSON 이 아닌 본문(과부하 안내 HTML)은 1회 재시도해 다음 응답을 쓴다")
+  void nonJsonBodyIsRetriedOnce() {
+    org.springframework.web.client.RestClient.Builder builder = org.springframework.web.client.RestClient.builder();
+    org.springframework.test.web.client.MockRestServiceServer server =
+        org.springframework.test.web.client.MockRestServiceServer.bindTo(builder).build();
+    server.expect(org.springframework.test.web.client.match.MockRestRequestMatchers.anything())
+        .andRespond(org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess(
+            "<html>Please limit requests</html>", org.springframework.http.MediaType.TEXT_HTML));
+    server.expect(org.springframework.test.web.client.match.MockRestRequestMatchers.anything())
+        .andRespond(org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess(
+            TIMELINE, org.springframework.http.MediaType.APPLICATION_JSON));
+
+    var fetch = adapter(builder).fetchTimeline(THEME, kr.hvy.blog.modules.stock.domain.code.TimelineMode.VOLUME,
+        java.time.LocalDate.of(2026, 12, 18), java.time.LocalDate.of(2026, 12, 18));
+
+    assertThat(fetch.rows()).hasSize(1);
+    server.verify();
+  }
+
+  @Test
+  @DisplayName("응답 타임아웃은 1회 재시도하고, 두 번 연속 실패하면 예외를 던진다(무한 재시도 없음)")
+  void timeoutIsRetriedOnceThenThrows() {
+    org.springframework.web.client.RestClient.Builder builder = org.springframework.web.client.RestClient.builder();
+    org.springframework.test.web.client.MockRestServiceServer server =
+        org.springframework.test.web.client.MockRestServiceServer.bindTo(builder).build();
+    server.expect(org.springframework.test.web.client.ExpectedCount.twice(),
+            org.springframework.test.web.client.match.MockRestRequestMatchers.anything())
+        .andRespond(org.springframework.test.web.client.response.MockRestResponseCreators.withException(
+            new java.net.SocketTimeoutException("Read timed out")));
+
+    org.assertj.core.api.Assertions.assertThatThrownBy(() -> adapter(builder).fetchArticles(THEME,
+            java.time.Instant.parse("2026-12-18T00:00:00Z"), java.time.Instant.parse("2026-12-19T00:00:00Z"), 10))
+        .isInstanceOf(org.springframework.web.client.ResourceAccessException.class);
+    server.verify();
+  }
 }

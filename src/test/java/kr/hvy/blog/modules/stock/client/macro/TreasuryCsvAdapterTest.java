@@ -48,4 +48,51 @@ class TreasuryCsvAdapterTest {
     assertThat("https://x/{year}/all?field_tdr_date_value={year}".replace(TreasuryCsvAdapter.YEAR_PLACEHOLDER, "2026"))
         .isEqualTo("https://x/2026/all?field_tdr_date_value=2026");
   }
+
+  private static final kr.hvy.blog.modules.stock.domain.model.MacroSeriesSpec SPEC = new kr.hvy.blog.modules.stock.domain.model.MacroSeriesSpec(
+      MacroSeries.UST10Y, MacroSource.TREASURY, "https://x.test/{year}/all?field_tdr_date_value={year}");
+  private static final String CSV_2026 = """
+      Date,"2 Yr","10 Yr"
+      12/31/2026,4.10,4.55
+      12/30/2026,4.12,4.57
+      """;
+
+  @Test
+  @DisplayName("연초에 새 연도 파일이 404 면 실패하지 않는다 — 구간이 전년에 걸치면 이미 받은 전년 파일만, 새해 안이면 전년 파일로 대체")
+  void newYearFileNotFoundFallsBackToPreviousYear() {
+    org.springframework.web.client.RestClient.Builder builder = org.springframework.web.client.RestClient.builder();
+    org.springframework.test.web.client.MockRestServiceServer server =
+        org.springframework.test.web.client.MockRestServiceServer.bindTo(builder).build();
+    // 1) [2026-12-28, 2027-01-02]: 2026 파일 → 2027 파일 404 → 전년은 이미 받았으니 추가 호출 없음
+    server.expect(org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo("https://x.test/2026/all?field_tdr_date_value=2026"))
+        .andRespond(org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess(CSV_2026, org.springframework.http.MediaType.TEXT_PLAIN));
+    server.expect(org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo("https://x.test/2027/all?field_tdr_date_value=2027"))
+        .andRespond(org.springframework.test.web.client.response.MockRestResponseCreators.withStatus(org.springframework.http.HttpStatus.NOT_FOUND));
+    // 2) [2027-01-02, 2027-01-05]: 2027 파일 404 → 2026 파일로 대체(그 구간 관측치는 없음)
+    server.expect(org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo("https://x.test/2027/all?field_tdr_date_value=2027"))
+        .andRespond(org.springframework.test.web.client.response.MockRestResponseCreators.withStatus(org.springframework.http.HttpStatus.NOT_FOUND));
+    server.expect(org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo("https://x.test/2026/all?field_tdr_date_value=2026"))
+        .andRespond(org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess(CSV_2026, org.springframework.http.MediaType.TEXT_PLAIN));
+    TreasuryCsvAdapter adapter = new TreasuryCsvAdapter(builder.build(), new kr.hvy.blog.modules.stock.client.MacroProperties());
+
+    var crossing = adapter.fetch(SPEC, LocalDate.of(2026, 12, 28), LocalDate.of(2027, 1, 2));
+    assertThat(crossing.rows()).extracting(MacroObservation::obsDate).containsExactly(LocalDate.of(2026, 12, 31), LocalDate.of(2026, 12, 30));
+    var newYearOnly = adapter.fetch(SPEC, LocalDate.of(2027, 1, 2), LocalDate.of(2027, 1, 5));
+    assertThat(newYearOnly.rows()).isEmpty();
+    server.verify();
+  }
+
+  @Test
+  @DisplayName("마지막 해가 아닌 연도의 404 는 그대로 실패한다(백필 구간 중간 파일 누락을 숨기지 않음)")
+  void notFoundForPastYearStillFails() {
+    org.springframework.web.client.RestClient.Builder builder = org.springframework.web.client.RestClient.builder();
+    org.springframework.test.web.client.MockRestServiceServer server =
+        org.springframework.test.web.client.MockRestServiceServer.bindTo(builder).build();
+    server.expect(org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo("https://x.test/2025/all?field_tdr_date_value=2025"))
+        .andRespond(org.springframework.test.web.client.response.MockRestResponseCreators.withStatus(org.springframework.http.HttpStatus.NOT_FOUND));
+    TreasuryCsvAdapter adapter = new TreasuryCsvAdapter(builder.build(), new kr.hvy.blog.modules.stock.client.MacroProperties());
+
+    org.assertj.core.api.Assertions.assertThatThrownBy(() -> adapter.fetch(SPEC, LocalDate.of(2025, 12, 1), LocalDate.of(2026, 1, 5)))
+        .isInstanceOf(org.springframework.web.client.HttpClientErrorException.NotFound.class);
+  }
 }

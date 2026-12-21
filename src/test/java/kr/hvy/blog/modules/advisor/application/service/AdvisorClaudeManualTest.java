@@ -106,6 +106,10 @@ class AdvisorClaudeManualTest {
     assertThat(elapsedSeconds).as("응답 타임아웃(%d초)의 절반을 넘으면 effort 를 낮추거나 타임아웃을 올린다", TIMEOUT_SECONDS).isLessThan(TIMEOUT_SECONDS / 2);
   }
 
+  /**
+   * 나머지 스키마 4종의 수용 실측. 오답노트·교훈은 nullable 필드(nullable enum = anyOf[{string enum},{null}], nullable 문자열·숫자 = 타입 배열)를 가진다 —
+   * 2026-12-21 이전 형태({"type":["string","null"],"enum":[…,null]})는 여기서 400 이었다. nullable 필드에 null 과 값이 둘 다 나오는지는 출력된 원문으로 확인한다.
+   */
   @Test
   @DisplayName("실제 모델: 나머지 스키마 4종(아침·장기·오답노트·교훈)을 output_config.format 이 400 없이 받아들인다")
   void realModelAcceptsOtherSchemas() {
@@ -123,7 +127,8 @@ class AdvisorClaudeManualTest {
 
     schemas.forEach((name, schema) -> {
       // 스키마 수용만 본다 — 내용은 무엇이든 스키마에 맞으면 된다
-      MarketJudgeClient.CallResult<Map> result = assist.call("주어진 스키마에 맞는 최소한의 JSON 을 한국어로 채워 답하라. 지어낸 값이어도 된다.",
+      MarketJudgeClient.CallResult<Map> result = assist.call("주어진 스키마에 맞는 최소한의 JSON 을 한국어로 채워 답하라. 지어낸 값이어도 된다. "
+              + "배열은 항목을 2개 이상 넣고, null 을 허용하는 필드는 한 항목에서는 값을, 다른 항목에서는 null 을 넣어라.",
           "{\"note\":\"스키마 수용 실측\"}", schema, Map.class);
       System.out.println("=== " + name + ": in/out " + result.usage().getPromptTokens() + "/" + result.usage().getCompletionTokens() + " → " + result.rawText());
       assertThat(result.provider()).as(name).isEqualTo(LlmProvider.CLAUDE);

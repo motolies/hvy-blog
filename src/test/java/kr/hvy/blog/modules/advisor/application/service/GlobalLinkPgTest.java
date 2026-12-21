@@ -25,9 +25,11 @@ import org.junit.jupiter.api.Test;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.init.ScriptUtils;
 import org.springframework.mock.env.MockEnvironment;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
@@ -46,6 +48,7 @@ class GlobalLinkPgTest {
   static final List<LocalDate> D = AdvisorSyntheticData.businessDays(LocalDate.of(2026, 1, 5), 90);
   static final LocalDate AS_OF = D.getLast();
 
+  private DriverManagerDataSource dataSource;
   private NamedParameterJdbcTemplate named;
   private JdbcTemplate jdbc;
   private AdvisorProperties properties;
@@ -81,9 +84,9 @@ class GlobalLinkPgTest {
 
   @BeforeEach
   void setUp() {
-    DriverManagerDataSource ds = new DriverManagerDataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
-    jdbc = new JdbcTemplate(ds);
-    named = new NamedParameterJdbcTemplate(ds);
+    dataSource = new DriverManagerDataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+    jdbc = new JdbcTemplate(dataSource);
+    named = new NamedParameterJdbcTemplate(dataSource);
     properties = new AdvisorProperties(new MockEnvironment());
     links = new GlobalLinkService(named, properties);
   }
@@ -170,6 +173,45 @@ class GlobalLinkPgTest {
         }
       }
     }
+  }
+
+  @Test
+  @DisplayName("밤사이 r1: 국내 연휴 뒤 첫 거래일엔 국내 직전 거래일 이후 미국 세션 전부의 누적(종가 대 종가), 평소엔 1일 수익률과 같고, 미국 휴장이면 직전 세션 1일 수익률 그대로")
+  void overnightAccumulatesSessionsSinceLastDomesticTradingDay() {
+    int n = D.size();
+    LocalDate nextMorning = AS_OF.plusDays(AS_OF.getDayOfWeek() == DayOfWeek.FRIDAY ? 3 : 1);
+    double single = spx(D.get(n - 1)) / spx(D.get(n - 2)) - 1;
+
+    // 평소: 국내 직전 거래일 = AS_OF, 그 이후 미국 세션은 AS_OF 하나 → 1일 수익률과 같은 값
+    GlobalLinkService.Overnight usual = links.overnight(List.of("SPX"), nextMorning).get("SPX");
+    assertThat(usual.date()).isEqualTo(AS_OF);
+    assertThat(usual.r1()).isCloseTo(single, within(1e-9));
+
+    // 국내 연휴(D[n-2]·D[n-1] 휴장 = KOSPI 일봉 없음): 직전 거래일 D[n-3] 이후 미국 3세션 누적 = close(D[n-1]) / close(D[n-4]) − 1. 롤백으로 원복
+    new TransactionTemplate(new DataSourceTransactionManager(dataSource)).executeWithoutResult(status -> {
+      status.setRollbackOnly();
+      jdbc.update("DELETE FROM tb_stock_index_daily WHERE index_code = '0001' AND trade_date IN (?, ?)", D.get(n - 2), D.get(n - 1));
+      GlobalLinkService.Overnight holiday = links.overnight(List.of("SPX", "COMP"), nextMorning).get("SPX");
+      assertThat(holiday.date()).as("날짜는 가장 최근 세션").isEqualTo(AS_OF);
+      assertThat(holiday.r1()).isCloseTo(spx(D.get(n - 1)) / spx(D.get(n - 4)) - 1, within(1e-9));
+      // 합성 SPX 는 ±1% 교대라 3세션 누적(≈ −1.0099%)과 하루치(≈ −1.0000%)가 가깝다 — 차이(≈1e-4)가 오차 한도(1e-9)보다 훨씬 크다는 것만 본다
+      assertThat(holiday.r1()).as("마지막 세션 하루치가 아니다").isNotCloseTo(single, within(1e-6));
+    });
+
+    // 미국 휴장(국내 직전 거래일 AS_OF 이후 세션 없음): 가장 최근 세션 D[n-2] 의 1일 수익률 그대로 — 호출부가 날짜로 "새 정보 없음" 을 판정한다
+    new TransactionTemplate(new DataSourceTransactionManager(dataSource)).executeWithoutResult(status -> {
+      status.setRollbackOnly();
+      jdbc.update("DELETE FROM tb_stock_global_market_daily WHERE symbol = 'SPX' AND trade_date = ?", AS_OF);
+      GlobalLinkService.Overnight closed = links.overnight(List.of("SPX"), nextMorning).get("SPX");
+      assertThat(closed.date()).isEqualTo(D.get(n - 2));
+      assertThat(closed.r1()).isCloseTo(spx(D.get(n - 2)) / spx(D.get(n - 3)) - 1, within(1e-9));
+    });
+  }
+
+  /** 저장된 SPX 종가 (NUMERIC 반올림 반영) */
+  private double spx(LocalDate date) {
+    return jdbc.queryForObject("SELECT close_price FROM tb_stock_global_market_daily WHERE symbol = 'SPX' AND trade_date = ?", BigDecimal.class, date)
+        .doubleValue();
   }
 
   @Test

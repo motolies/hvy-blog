@@ -45,12 +45,7 @@ public interface StockCollectRunRepository extends JpaRepository<StockCollectRun
       @Param("fails") long fails, @Param("now") Instant now);
 
   /**
-   * 오래 RUNNING 으로 남은 run 을 FAILED 로 일괄 정리한다 (프로세스 강제 종료 복구).
+   * before 이전에 시작해 아직 status 인 run (기동 시 RUNNING 정리 대상). 정리 결과를 알림에 싣기 위해 벌크 UPDATE 대신 행을 읽어 닫는다.
    */
-  @Modifying
-  @Query("UPDATE StockCollectRun r "
-      + "SET r.status = :failed, r.finishedAt = :now, r.errorMessage = :message, r.updated.at = :now "
-      + "WHERE r.status = :running AND r.startedAt < :before")
-  int reconcileStale(@Param("running") CollectStatus running, @Param("failed") CollectStatus failed,
-      @Param("before") Instant before, @Param("now") Instant now, @Param("message") String message);
+  List<StockCollectRun> findAllByStatusAndStartedAtBeforeOrderByRunId(CollectStatus status, Instant before);
 }

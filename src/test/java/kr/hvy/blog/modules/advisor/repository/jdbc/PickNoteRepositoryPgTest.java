@@ -176,6 +176,36 @@ class PickNoteRepositoryPgTest {
   }
 
   @Test
+  @DisplayName("T+5 채점 결측 픽은 closeWithoutExcess 로 OPEN 유지 + finalized_at 만 — 집계·확정 대기·보충 대상에서 빠지고, 이미 확정된 행·재호출은 0건")
+  void closeWithoutExcessKeepsOpen() {
+    Instant noted = Instant.parse("2026-09-12T03:00:00Z");
+    notes.insertAll(List.of(
+        note("T01", noted, PickNoteClass.ON_TRACK, 0.010, 1.5, "a", "b", null),
+        note("T02", noted, PickNoteClass.IDIOSYNCRATIC, -0.020, -2.4, "a", "b", null)));
+    Instant finalizedAt = Instant.parse("2026-09-18T11:00:00Z");
+    assertThat(notes.finalize(adviceId, Map.of("T01", 0.03), finalizedAt)).isEqualTo(1);
+    assertThat(notes.countStaleOpen(BASE.plusDays(1))).as("T02 는 확정값이 없어 대기 중").isEqualTo(1);
+    assertThat(notes.findAdviceIdsWithOpenNotes()).containsExactly(adviceId);
+
+    assertThat(notes.closeWithoutExcess(adviceId, List.of("T01", "T02", "T99"), finalizedAt)).as("이미 확정된 T01·없는 T99 는 0건").isEqualTo(1);
+    Map<String, PickNoteRow> byTicker = new LinkedHashMap<>();
+    notes.findByAdvice(adviceId).forEach(n -> byTicker.put(n.ticker(), n));
+    assertThat(byTicker.get("T01").status()).isEqualTo(PickNoteStatus.CONFIRMED);
+    assertThat(byTicker.get("T01").finalExcess()).isEqualTo(0.03);
+    PickNoteRow t02 = byTicker.get("T02");
+    assertThat(t02.status()).as("새 상태값 없이 OPEN 유지").isEqualTo(PickNoteStatus.OPEN);
+    assertThat(t02.finalExcess()).isNull();
+    assertThat(t02.finalizedAt()).isEqualTo(finalizedAt);
+    assertThat(notes.countStaleOpen(BASE.plusDays(1))).as("OPEN 10영업일 초과 경보에서 빠진다").isZero();
+    assertThat(notes.findAdviceIdsWithOpenNotes()).as("보충(NOTE_SWEEP) 대상도 아니다").isEmpty();
+    assertThat(notes.findFinalized(BASE.minusDays(20), BASE, finalizedAt)).as("집계는 CONFIRMED·REFUTED 만").extracting(PickNoteRow::ticker)
+        .containsExactly("T01");
+
+    assertThat(notes.closeWithoutExcess(adviceId, List.of("T02"), finalizedAt.plusSeconds(60))).as("재호출은 0건").isZero();
+    assertThat(notes.closeWithoutExcess(adviceId, List.of(), finalizedAt)).isZero();
+  }
+
+  @Test
   @DisplayName("같은 점검에 같은 티커는 UNIQUE 가 막고, 판단 삭제는 점검·노트를 CASCADE 로 지운다")
   void uniqueAndCascade() {
     Instant noted = Instant.parse("2026-09-12T03:00:00Z");

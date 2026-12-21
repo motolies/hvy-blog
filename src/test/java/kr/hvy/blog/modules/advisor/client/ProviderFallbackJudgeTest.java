@@ -163,7 +163,10 @@ class ProviderFallbackJudgeTest {
         + (detailsJson == null ? "" : ",\"details\":" + detailsJson) + "},\"request_id\":\"req_x\"}";
   }
 
-  /** 운영 스키마 팩토리 5종 + 최소 스키마. LessonSchemaFactory 는 타입 배열(["string","null"])과 null enum 을 쓴다 */
+  /**
+   * 운영 스키마 팩토리 5종 + 최소 스키마. Lesson·Note 는 nullable enum 을 형제 키 없는 anyOf([{string enum}, {null}])로, nullable 문자열·숫자는
+   * 타입 배열(["string","null"])로 쓴다 — 공급자 제약 자체는 AdvisorSchemaConstraintTest 가, 실제 수용은 AdvisorClaudeManualTest 가 본다
+   */
   static Stream<Arguments> schemas() {
     List<String> tickers = List.of("005930", "000660");
     List<String> sectors = List.of("G25", "G45");

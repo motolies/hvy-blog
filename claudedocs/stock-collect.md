@@ -33,7 +33,7 @@
 | POST | `/api/stock/admin/collect/{jobType}` | 잡 실행. 장시간 잡(`longRunning`)은 `kisBackfillExecutor` 에 제출 후 **202**, 짧은 잡(MASTER·HOLIDAY·VALIDATE)은 완료 후 200. 2026-09-08 부터 ADJUST_FACTOR·DERIVED_REFRESH·DAILY·WEEKLY·OVERSEAS_DAILY 도 202 (수 분 잡이 동기로 돌면 프록시 타임아웃 뒤 RUNNING 이 남아 재호출이 409) |
 | POST | `/api/stock/admin/collect/reload` | 지정 종목·기간 일봉 부분 재적재(`tickers` 필수, 체크포인트 RELOAD 네임스페이스) |
 | GET | `/runs?jobType=&limit=` / `/runs/{runId}` | 실행 이력 (카운터·metadata_json·실패 표본) |
-| POST | `/runs/{runId}/cancel` | 협조적 취소(종목 경계에서 3초 내 감지, 인터럽트 없음) |
+| POST | `/runs/{runId}/cancel` | 협조적 취소(종목 경계에서 3초 내 감지, 인터럽트 없음). 취소 확인 조회가 DB 오류로 실패하면 취소 아님으로 보고 다음 경계에서 다시 본다 |
 | GET | `/checkpoints?jobType=&status=&limit=` / `/checkpoints/summary?jobType=` | 재개 지점·진행률 |
 | GET/POST | `/token`, `/token/refresh` | 토큰 상태·강제 재발급 |
 
@@ -61,10 +61,10 @@ curl -X POST $B/HOLIDAY -H "$H" -d '{"startDate":"2026-01-01"}'   # startDate �
 curl -X POST $B/INDEX_BACKFILL                           # 지수 마스터 전체 × 10년 (202)
 curl -X POST $B/PRICE_BACKFILL -H "$H" -d '{"tickerFrom":"000000","tickerTo":"099999"}'   # 900종목씩 3일 밤 분할 권장
 curl -X POST $B/STOCK_INFO                               # 상장일·상폐일 보강
-curl -X POST $B/CORP_ACTION                              # 예탁원 7종 2015~ 92일 청크. 페이지 상한(100)에 걸리면 기간을 반으로 나눠 재조회 — run 메타 ksdSplits / ksdTruncatedDays(1일에서도 잘림, 0 이어야) / ksdRepeatedPages(같은 페이지 반복)
+curl -X POST $B/CORP_ACTION                              # 예탁원 7종 2015~ 92일 청크. 페이지 상한(100)에 걸리면 기간을 반으로 나눠 재조회 — run 메타 ksdSplits / ksdTruncatedDays(1일에서도 잘림, 0 이어야) / ksdRepeatedPages(같은 페이지 반복으로 중단된 구간 수 — 그 구간은 분할 없이 실패 기록)
 curl -X POST $B/ADJUST_FACTOR                            # 계수 산출 → MV → KIS 수정주가 표본 20종목 대조
 curl -X POST $B/INVESTOR_BACKFILL                        # 소급 깊이 실측 (EXHAUSTED 분포 확인)
-curl -X POST $B/VALUATION                                # 오늘 스냅샷(시총·PER·PBR). 당일만 제공되므로 DAILY 로 누적 (BACKFILL_ALL 은 날짜 필터를 떼고 넘김)
+curl -X POST $B/VALUATION                                # 오늘 스냅샷(시총·PER·PBR). 당일만 제공되므로 DAILY 로 누적 (BACKFILL_ALL 은 날짜 필터를 떼고 넘김). 오늘이 개장일이고 15:30 이후일 때만 적재, 아니면 메타 skipped 만 남김
 curl -X POST $B/MARKET_STAT                              # 공매도·신용·프로그램 최근 window-days
 curl -X POST $B/MARKET_INVESTOR_BACKFILL                 # 시장별(KOSPI·KOSDAQ) 투자자 15주체 2015~ (202, 영업일 역순. 호출당 ≈300일 응답이라 시장당 ≈10호출). 단위 정규화(§14) 재수집은 -d '{"resetCheckpoint":true}'
 curl -X POST $B/ETF_NAV_BACKFILL                         # 활성 ETF(EF) NAV·괴리율 2015~ (202, ≈1,000종목 × 29윈도우 ≈ 30분)
@@ -75,21 +75,23 @@ curl -X POST $B/VALIDATE                                 # 정합성 점검
 ```
 
 - 진행 확인: `GET $B/checkpoints/summary?jobType=PRICE_BACKFILL` (DONE ≥ 99% 목표, `EXHAUSTED` = KIS 소급 한계, `PAUSED` = 윈도우 상한(`kis.backfill.max-windows`) 도달·재트리거로 이어감, `FAILED` = 5회 초과).
+- 날짜 창 백필(`DateWindowPaginator`)의 소급 한계 판정: 빈 창이 3회 연속이거나 빈 창이 하한일(목표 시작일·상장일 중 늦은 날)까지 덮어야 끝낸다(`EXHAUSTED`, 상장일 근처까지 받았으면 `REACHED_TARGET`). 한 번 빈 창은 장기 거래정지·자료 공백일 수 있어 창을 한 칸 더 과거로 옮겨 계속 본다 — 2026-12 전엔 첫 빈 창에서 끝내 정지 이전 이력을 영영 받지 않았다. 빈 창은 저장이 없어 체크포인트도 옮기지 않는다.
 - 백필 실행기는 단일 스레드(큐 10). 다른 백필 잡을 넣으면 순서대로 돈다. 같은 잡은 409.
 - 종목 동시성 `kis.backfill.concurrency`(3), 전역 한도 `kis.rate-limit`(호출 간 최소 간격 67ms ≈ 15건/초로 균등 분산. EGW00201 은 10초 안 3회 이상 몰릴 때만 간격 ×1.5(상한 500ms), 연속 성공 200회마다 ÷1.5 원복. 단발은 `KisApiClient` 재시도 5회·1초 대기가 흡수. 2026-09-12 교체, §9).
+- 일시 장애·토큰(`KisApiClient`): 5xx·네트워크 오류·OPSQ0008 과 함께, HTTP 200 인데 `rt_cd` 를 읽을 수 없는 본문(점검 안내 HTML 등 JSON 아님)도 업무 오류가 아니라 같은 백오프 재시도에 태운다. 접근토큰을 얻지 못하면(발급 실패·억제 중) 그 호출을 재시도 불가 실패로 `tb_stock_kis_api_failure` 에 남긴다(`kis_msg_cd` = 토큰 응답 error_code, 없으면 `TOKEN_ISSUE` — `SystemicFailureGuard` 집계 대상). 발급이 실패하면 `kis.token.issue-interval`(60초) 동안 토큰 엔드포인트를 다시 부르지 않고, 그동안 일반 조회는 아직 만료되지 않은 기존 토큰(갱신 구간 `refresh-buffer` 안)을 쓴다 — 갱신 시점 실패가 종목마다 재발급 호출로 번지지 않게. 토큰 무효 응답 뒤의 강제 재발급은 무효라고 들은 기존 토큰으로 돌아가지 않고 실패한다.
 
 ## 5. 스케줄 (KST, `@Profile("!default")`, prod 전부 활성 2026-09-13, yml `enabled` 로 개별 on/off — 기동 시 평가)
 
 | 스케줄러 | cron | 잡 | lockAtMostFor |
 |---|---|---|---|
-| `StockMasterScheduler` | 평일 05:30 | MASTER(마스터 3종 + theme_code.mst → KRX·THEME 섹터맵, 테마 실패 시 THEME 만 건너뜀 `themeError`) → HOLIDAY(1페이지) | 15m |
+| `StockMasterScheduler` | 평일 05:30 | MASTER(마스터 3종 + theme_code.mst → KRX·THEME 섹터맵, 테마 실패·마스터 종목과 매칭 0건이면 THEME 만 건너뜀 `themeError`. 반영 전 검증: 시장별 ≥500건·주권(ST) ≥1,500건·직전 활성 대비 비활성화 비율 ≤ `kis.master-file.max-deactivation-ratio`(0.05) — 어기면 아무것도 반영하지 않고 FAILED, 정상 대량 상폐면 설정값을 올려 재실행) → HOLIDAY(1페이지) | 15m |
 | `StockDailyCollectScheduler` | 평일 18:30 | DAILY: INDEX → PRICE → VALUATION → INVESTOR → MARKET_INVESTOR(시장별 오늘 1회, +2호출) → ETF_NAV(활성 ETF 최근 1윈도우, +≈1,000호출) → STATS(`kis.stats.enabled`, 기본 **true**, 종목당 3호출 ≈ 9.5분) → CA_HINT → VALIDATE → DERIVED(MV 3개 전체 REFRESH + 지표 30일 증분; 09-09 실측 8.5분, 창 함수 개선 후 목표 ≈4분) (총 ≈20~25분) | 40m |
 | `StockOverseasScheduler` | 화~토 06:30 | OVERSEAS_DAILY | 15m |
 | `StockMacroScheduler`(2026-09-20, 기본 off) | 화~토 06:35·08:35 | MACRO: `macro.series` 시리즈별 최근 10일 CSV 재수집 upsert(값 정정 시 `observed_at` 불변). 08:35 는 겨울 CBOE 게시 지연 보충 | 10m |
 | `StockEventFeedScheduler`(2026-09-20, 기본 off) | 화~토 06:40 · 평일 19:20 | NEWS: GDELT 테마 6 × (기사량·톤 시계열 최근 30일 완결 UTC 일자 → `tb_stock_event_timeline` LIVE) + 헤드라인 36h → `tb_stock_news(GDELT)`. 호출 간격 6초·429 백오프, 한 번에 ≈2~3분 | 15m ×2(락 AM/PM) |
 | `StockWeeklyScheduler` | 일 03:00 | WEEKLY: CORP_ACTION(±3개월) → STOCK_INFO(기업행사에만 있는 종목을 조회해 상폐일 있는 것만 비활성 마스터 행으로, 메타 `stockInfoCandidates`/`stockInfoApplied`) → ADJUST_FACTOR → FINANCIAL(정정 감지) → DERIVED_FULL(지표 테이블 전체 재계산 ≈22분 + MV ≈5분) | 2h |
 
-- DAILY 는 휴장일이면 run 만 남기고 끝난다(`force:true` 로 무시, failures 0 이라 Slack 없음). PRICE 단계 실패 시 DERIVED 만 건너뛴다. 단계별 상태·소요·`processed`·`failures` 는 run `metadata_json.steps[]`. 단계가 예외로 죽거나 단계 안 실패율 ≥5% 면 종목 비율과 무관하게 `#hvy-error`(§8, 2026-09-13).
+- DAILY 기준일은 요청 `endDate`(자정을 넘긴 보충), 없으면 오늘(KST)이고 run.target_date·휴장일 판정·VALIDATE 가 모두 이 날짜를 쓴다(오늘 이후면 400). 기준일이 휴장일이면 run 만 남기고 끝난다(`force:true` 로 무시, failures 0 이라 Slack 없음). VALUATION(현재가 스냅샷)은 기준일 = 오늘·개장일·15:30 이후일 때만 적재하고 아니면 사유와 함께 SKIPPED 다(force 여도 같다 — 직전 개장일 값을 다른 날짜로 저장하지 않는다). VALUATION 실패 종목은 단계 끝에서 30초 뒤 1회 재시도하며(메타 `valuationRetried`·`valuationRecovered`), 1차 실패가 대상의 20% 를 넘으면 체계적 장애로 보고 재시도를 생략한다(`valuationRetrySkipped`). PRICE 단계 실패 시 DERIVED 만 건너뛴다. 단계별 상태·소요·`processed`·`failures` 는 run `metadata_json.steps[]`. 단계가 예외로 죽거나 단계 안 실패율 ≥5% 면 종목 비율과 무관하게 `#hvy-error`(§8, 2026-09-13).
 - 스케줄러가 켜진 뒤 첫 주 관찰 기준: 영업일 5일 연속 DAILY SUCCESS/PARTIAL(<1%) + `steps[]` 전부 OK(STATS SKIPPED 는 설정), 소요 DAILY <30분(락 40m)·WEEKLY <90분(락 2h), Slack ERROR 0 (온 ERROR 는 run 행 또는 `[주식 수집 미실행]` 에 반드시 대응해야 하고 고아 알림은 오탐), 휴장일 run 은 SUCCESS + `skipped`.
   ```sql
   -- 최근 7일 DAILY/WEEKLY 단계별 상태·소요·처리/실패
@@ -107,7 +109,7 @@ curl -X POST $B/VALIDATE                                 # 정합성 점검
 |---|---|---|
 | `tb_stock_master` / `tb_stock_master_history` | ticker / (ticker, valid_from) | 현재 상태 / SCD2(`snapshot_hash`, 구간 [valid_from, valid_to)) — 이력 시작 = 구축일 |
 | `tb_stock_index_master`, `tb_stock_index_daily` | index_code / (code, date) | 업종코드 마스터(idxcode.mst), 지수 일봉. `0001` 날짜 집합 = 영업일 정본 |
-| `tb_stock_market_holiday` | trade_date | 미래 개장일 판정 |
+| `tb_stock_market_holiday` | trade_date | 오늘·미래 개장일 판정. 과거 날짜는 `vw_stock_market_calendar`(실제 거래 발생일)가 정본이고 뷰 구간 밖일 때만 이 테이블(없으면 평일=개장) — `MarketCalendarService.isTradingDay` |
 | `tb_stock_daily_price` | (ticker, date) | **원주가** OHLCV + 락구분·분할비율·mod_yn 힌트, 등락률은 전일대비/전일종가로 계산 |
 | `tb_stock_valuation_daily` | (ticker, date) | 시총(원, `hts_avls`×1e8)·PER·PBR·EPS·BPS·52주·외인소진율 — 당일만 제공, 매일 누적 |
 | `tb_stock_investor_daily` | (ticker, date) | 외국인·기관·개인·연기금(기금)·기타 순매수 금액/수량 (FHPTJ04160001) |
@@ -123,6 +125,7 @@ curl -X POST $B/VALIDATE                                 # 정합성 점검
 
 파생(`stock-derived.sql`): `mv_stock_adjust_factor`(EXP(SUM(LN)) 누적 계수, 이벤트 보유 종목만) → `vw_stock_daily_price_adj`(**가격 소비자의 유일한 진입점**) → `tb_stock_daily_metric`(**테이블**, ret 1/5/20/60/120, MA 5/20/60/120, 이격도, 52주 고점 252행, 거래대금 5/60, 외인·기관 5일 — 계산식은 `DerivedViewRefresher.DAILY_METRIC_UPSERT_SQL`, DAILY 는 최근 `kis.derived.metric-recompute-days`(30일)만 재계산·WEEKLY 는 전체; 이동평균은 누적합 − LAG, 52주 고점은 21행 블록 × 12 — §9 실행 계획 실측) → `mv_stock_index_metric` → `mv_stock_sector_daily`(현재 KRX 매핑으로 과거를 근사) / `vw_stock_universe_daily`(ST·활성·비정지·비관리·시총 1,000억·거래대금 5일 10억 하한) / `vw_stock_market_calendar`.
 MV REFRESH 는 `kis.derived.concurrently`(기본 false) 를 따르고 순서는 `DerivedMetricRefreshService.REFRESH_ORDER`(계수 MV → 지표 테이블 → 지수 MV → 섹터 MV).
+파생 갱신(DERIVED_REFRESH, DAILY·WEEKLY 의 파생 단계, ADJUST_FACTOR 의 계수 MV)은 PG 세션 advisory lock(`DerivedViewRefresher.withRefreshLock`, 락 전용 커넥션)으로 DB 전역 직렬화한다 — 잡 유형이 달라 run 배제가 서로를 막지 못해, 겹치면 같은 지표 행을 다른 순서로 UPSERT 해 교착이 나거나 같은 MV 를 이중 갱신할 수 있었다. 다른 갱신이 잡고 있으면 끝날 때까지 기다린다(로그 `다른 파생 갱신이 진행 중`).
 
 이름 규약: 테이블·뷰·MV 는 전부 `tb_stock_` / `vw_stock_` / `mv_stock_` 접두사다(`\dt tb_stock_*` 로 한 번에 본다). JPA 엔티티는 `HvyPhysicalNamingStrategy` 가 클래스명에 `tb_` 를 무조건 붙이므로 `@Table` 없이 클래스명(`StockKisToken` → `tb_stock_kis_token`)으로 맞춘다.
 enum 규약: stock 모듈의 public enum 은 모두 `EnumCode<String>`(hvy-common) 을 구현하고 **code == 상수명**이다(부분 인덱스 `status='RUNNING'`·체크포인트 키·REST 경로 변수가 상수명 기준). 엔티티 필드는 `domain/code/converter/*Converter`(`@Convert`), JdbcTemplate 라이터는 `getCode()` / `EnumCodes.fromCode()` 로 읽고 쓴다. `StockEnumCodeTest` 가 불변식과 누락을 잡는다.
@@ -141,6 +144,8 @@ enum 규약: stock 모듈의 public enum 은 모두 `EnumCode<String>`(hvy-commo
 
 검증: `ADJUST_FACTOR` 잡이 이벤트 보유 종목 20개(또는 `tickers`)를 KIS 수정주가(`FID_ORG_ADJ_PRC=0`) 최근 3윈도우와 대조해 상대오차 ≤ 0.5% 면 `verified=true`. 거래량 오차는 run 메타데이터(`verification`)에 남는다 → **KIS 가 거래량도 보정하는지의 실측값**.
 
+효력일 검산(`AdjustFactorService.plausible`): 효력일 직전 종가 → 효력일(이후 첫 거래일) 종가의 관측 비율이 계수의 1/band ~ band 배 밖이면 단위·효력일 오해로 보고 계수를 저장하지 않는다(run 메타 `implausible`). band 는 1.5(가격제한 ±30% 안의 당일 등락), 액면분할·병합·감자는 변경상장일 시초가가 기준가의 50~200% 에서 정해져 2.6 이다(2026-12 — 1.5 로는 정상 병합 `factor=10 observed=15.67` 을 지웠다. 가격이 안 바뀐 스팩 합병 `factor=5 observed=1.0` 은 여전히 밖). 같은 과거 이벤트가 매 실행 다시 걸리므로 건별 로그는 DEBUG 이고 WARN 은 요약 1줄(전체 건수 + 직전 실행 대비 신규 건, 메타 `eventsImplausibleNew`)이다.
+
 효력일 상한(2026-09-08): 예탁원 일정은 오늘 +90일까지 들어오므로 `mv_stock_adjust_factor` 는 **효력일 ≤ 오늘(KST)** 인 이벤트만 곱한다. DAILY 가 매일 REFRESH 하므로 효력일 당일 자동 반영된다. 비율이 사전에 확정되는 분할·병합·무상증자·감자는 미리 계수를 만들어 두고, **유상증자만 권리락 전일 종가가 필요해 효력일이 지난 뒤(WEEKLY ADJUST_FACTOR)에 산출**한다 → 유상증자는 효력일~다음 일요일 최대 6일 미반영(run 메타 `eventsDeferred`).
 
 ## 8. Slack 임계 (`CollectNotifier`)
@@ -154,14 +159,17 @@ enum 규약: stock 모듈의 public enum 은 모두 `EnumCode<String>`(hvy-commo
 | 종목 단위 실패율 < 1% | 로그만, run `PARTIAL` | |
 | run 카운터 flush 실패 | 최소 `#hvy-notify` | 인프라 신호(floor) |
 | **스케줄 트리거 거부**(KIS 키 누락·이미 실행 중·DB 오류로 run 이 생성되지 않음) | `#hvy-error` + 멘션 | 2026-09-13. `[주식 수집 미실행]`. API 트리거는 400/409 응답만, BACKFILL_ALL 하위 run 은 상위 비율 알림으로 대신함 |
+| **재기동이 끊은 RUNNING run 정리**(기동 시) | `#hvy-error` + 멘션 | `[주식 수집 중단]` 한 통. run 마다 잡 유형·기준일·재실행 안내(DAILY 는 자정이 지났으면 `endDate` 지정) |
+| **run 종료 기록 실패**(재시도 후에도) | `#hvy-error` + 멘션 | `[주식 수집 종료 기록 실패]`. run 이 RUNNING 으로 남아 같은 잡이 거부되므로 DB 복구 후 `POST /runs/{runId}/cancel` 또는 재기동 |
 
 우선순위 ERROR > NOTIFY > 로그, 한 run 에 한 통. 메시지에는 종목을 나열하지 않고 결손 단계·대표 오류 3건·EGW00201 횟수만.
 
-- 정합성(`CollectValidationService`): 활성 종목 대비 당일 일봉 행 수 차이 > 2% → `#hvy-error`, 결측·이상치(|등락률|>30% 이고 ±3일 기업행사 없음)·OHLC 위반·52주 편차(>1%, 계수 없는 종목) → `#hvy-notify`. PRICE 단계가 죽으면 행 수 경고(증상)와 단계 결손(원인)이 같은 run 에 2통 오는 것은 의도 — VALIDATE 를 건너뛰면 절반 처리 후 죽은 경우의 결측 목록을 잃는다.
+- 정합성(`CollectValidationService`): 당일 일봉이 0건(활성 종목 있음)이면 PRICE 단계 결손으로 `#hvy-error`(2026-12 전엔 행 수 경고가 일봉 >0 조건이라 이 경우만 빠졌다), 활성 종목 대비 당일 일봉 행 수 차이 > 2% → `#hvy-error`, 결측 목록은 행 수 비교와 같은 모집단(활성·비정지·수집 대상 증권그룹)으로 뽑는다, 결측·이상치(|등락률|>30% 이고 ±3일 기업행사 없음)·OHLC 위반·52주 편차(>1%, 계수 없는 종목) → `#hvy-notify`. PRICE 단계가 죽으면 행 수 경고(증상)와 단계 결손(원인)이 같은 run 에 2통 오는 것은 의도 — VALIDATE 를 건너뛰면 절반 처리 후 죽은 경우의 결측 목록을 잃는다.
 
 ## 9. 복구·재적재
 
-- 프로세스 강제 종료·재배포: 기동 시 RUNNING run 을 **전부** FAILED 로 정리한다(`kis.run.reconcile-all-on-startup=true`, 단일 인스턴스 전제). 다중 인스턴스로 가면 false 로 두고 `stale-after`(6h) 기준만 쓴다. 체크포인트 `IN_PROGRESS` 는 다음 트리거가 커서부터 이어받는다.
+- 프로세스 강제 종료·재배포: 기동 시 RUNNING run 을 **전부** FAILED 로 정리한다(`kis.run.reconcile-all-on-startup=true`, 단일 인스턴스 전제). 다중 인스턴스로 가면 false 로 두고 `stale-after`(6h) 기준만 쓴다. 체크포인트 `IN_PROGRESS` 는 다음 트리거가 커서부터 이어받는다. 정리한 run 이 있으면 `#hvy-error` 로 한 통 알린다(§8).
+- run 종료 기록(`StockCollectOrchestrator`): 본문이 무엇을 던지든(Error 포함) 종료 상태와 최종 메타를 finally 에서 한 트랜잭션으로 기록한다(`CollectRunService.close` — 이미 취소로 닫힌 run 은 메타만). 실패하면 메타 없이 상태만 1회 재시도하고(성공하면 메타를 한 번 더 시도, 그 실패는 로그만), 상태 재시도까지 실패하면 `#hvy-error`(§8)로 알린다. Error 는 기록 뒤 다시 던진다. 2026-12 전엔 실패 경로에서 메타 저장이 종료 기록보다 먼저라 DB 순단·Error 때 run 이 RUNNING 으로 남아 다음 기동 전까지 같은 잡이 전부 거부될 수 있었다.
 - 특정 종목 다시 받기: `POST /reload {"tickers":["005930"],"startDate":"2024-01-01"}` (삭제 없이 upsert 덮어쓰기).
 - 체크포인트 FAILED 5회 초과 → 건너뜀. 되돌리려면 `{"tickers":[…],"resetCheckpoint":true}`.
 - 같은 잡을 RUNNING 중에 다시 부르면 **409** 와 `runningRunId` 를 돌려준다. 2026-09-08 이전엔 제약 위반을 같은 세션에서 조회하다 Hibernate `null identifier` 로 500 이 났다(수정됨). 진행 중인지 모르겠으면 `GET /runs?jobType=…&limit=1` 의 status 를 본다.
@@ -169,7 +177,7 @@ enum 규약: stock 모듈의 public enum 은 모두 `EnumCode<String>`(hvy-commo
 - KIS 장애로 하루 결손: 다음 날 DAILY 가 최근 100건 윈도우를 재수집하므로 자동 복구. 2일 이상은 reload.
 - MV 미적용 상태(psql 전): `ADJUST_FACTOR`·`DERIVED_REFRESH` 는 경고만 남기고 건너뛴다.
 - **ETF NAV `numeric field overflow`(2026-09-09, 265690)**: 등락률·NAV 등락률·괴리율이 NUMERIC(8,4) 였는데 NAV 없는 날 KIS 가 10^4 이상 값을 줘 그 종목의 배치가 통째로 실패하고 체크포인트가 FAILED 로 남았다. `migrate/20260912_01_etf_nav_rate_width.sql` 로 12,4 확장 후 `POST /ETF_NAV_BACKFILL` 재트리거(FAILED 는 attempt<5 라 커서부터 이어감). 소비자는 |괴리율| ≥ 10000 을 NAV 없음으로 취급한다.
-- **예탁원 연속조회 잘림(2026-09-09 로그 `연속조회 페이지 상한 도달 maxPages=30` 94회: LIST_INFO 47·DIVIDEND 43·REV_SPLIT 3·BONUS_ISSUE 1)**: 페이지네이터가 상한에서 WARN 만 남기고 부분 목록을 돌려줘 run 은 SUCCESS 였다 — 전 종목 92일 청크가 고볼륨 종류에서 거의 매번 잘렸고, 분할·무증 이벤트 누락은 수정계수 누락으로 이어진다. 수정: `TrContPaginator` 가 `PageResult(truncated, repeated)` 를 돌려주고(휴장일 15페이지·투자자 5페이지는 의도된 창이라 DEBUG), `CorporateActionCollectService` 는 잘린 기간을 반으로 나눠 재귀(상한 100, 하루에서도 잘리면 실패 기록), 같은 페이지 반복은 즉시 중단·`ksdRepeatedPages` 로 집계. **재적재**: `POST /CORP_ACTION`(2015~ 전체) → `POST /ADJUST_FACTOR` → 다음 WEEKLY 가 지표 전체 재계산. 페이지 크기·연속조회 지원 여부는 `KisKsdInfoManualTest` 로 실측(§10).
+- **예탁원 연속조회 잘림(2026-09-09 로그 `연속조회 페이지 상한 도달 maxPages=30` 94회: LIST_INFO 47·DIVIDEND 43·REV_SPLIT 3·BONUS_ISSUE 1)**: 페이지네이터가 상한에서 WARN 만 남기고 부분 목록을 돌려줘 run 은 SUCCESS 였다 — 전 종목 92일 청크가 고볼륨 종류에서 거의 매번 잘렸고, 분할·무증 이벤트 누락은 수정계수 누락으로 이어진다. 수정: `TrContPaginator` 가 `PageResult(truncated, repeated)` 를 돌려주고(휴장일 15페이지·투자자 5페이지는 의도된 창이라 DEBUG), `CorporateActionCollectService` 는 잘린 기간을 반으로 나눠 재귀(상한 100, 하루에서도 잘리면 실패 기록), 같은 페이지 반복은 즉시 중단·`ksdRepeatedPages` 로 집계. 2026-12 부터 반복은 "다음 페이지가 남았는데 못 받은" 잘림이라 `PageResult.truncated=true` 로도 표시하고 WARN 을 남기며, 반복은 기간을 줄여도 다시 나오므로 그 구간은 분할하지 않고 받은 행만 저장한 뒤 실패로 기록한다(`ksdRepeatedPages` 는 구간당 1회). 같은 때부터 격리 단위도 좁혔다: 매핑(비숫자 값 등)·저장이 실패한 행만, 예상 못 한 예외는 그 종류만 실패로 기록하고 나머지 행·종류는 계속한다(전엔 한 행이 7종 루프 전체를 중단). **재적재**: `POST /CORP_ACTION`(2015~ 전체) → `POST /ADJUST_FACTOR` → 다음 WEEKLY 가 지표 전체 재계산. 페이지 크기·연속조회 지원 여부는 `KisKsdInfoManualTest` 로 실측(§10).
   ```sql
   -- 잘림 규모 추정: 92일 청크별 행 수에 같은 최댓값이 반복되면 그 값이 (30페이지 × 페이지 크기) 상한
   SELECT action_type, (record_date - DATE '2015-01-01') / 92 AS chunk, COUNT(*) FROM tb_stock_corporate_action GROUP BY 1, 2 ORDER BY 1, 3 DESC;
@@ -189,7 +197,7 @@ enum 규약: stock 모듈의 public enum 은 모두 `EnumCode<String>`(hvy-commo
   ```
 - 재무 확장 9컬럼(2026-09-08)은 첫 재조회에서 기존 최신 행에 **채워지고 리비전을 올리지 않는다**(핵심 10개가 같고 확장이 전부 NULL 일 때). 채우려면 `POST /FINANCIAL_BACKFILL -d '{"resetCheckpoint":true}'` 또는 다음 WEEKLY.
 - 2026-09-08 효력일 상한 도입 이전에 적재된 **미래 유상증자 계수 행**은 효력일에 잘못된 계수(최근 종가 기준)로 켜질 수 있어 1회 수기 삭제한다(다른 유형의 미래 행은 MV 술어로 무해): `DELETE FROM tb_stock_adjust_event WHERE action_type='RIGHTS_ISSUE' AND effective_date > (now() AT TIME ZONE 'Asia/Seoul')::date`.
-- **`[주식 수집 미실행]` 알림 대응(2026-09-13)**: 원인이 "이미 실행 중" 이면 `GET /runs?jobType=…&limit=1` 로 RUNNING 이 끝나길 기다렸다가 `POST /{jobType}` 로 보충, "KIS_APP_KEY" 면 환경변수 확인 후 재기동. DAILY 는 다음 날 100건 윈도우로 가격·수급이 자동 복구되지만 **VALUATION 은 당일만 제공되므로 그날 안에 `POST /DAILY {"force":true}`** 로 보충한다.
+- **`[주식 수집 미실행]` 알림 대응(2026-09-13)**: 원인이 "이미 실행 중" 이면 `GET /runs?jobType=…&limit=1` 로 RUNNING 이 끝나길 기다렸다가 `POST /{jobType}` 로 보충, "KIS_APP_KEY" 면 환경변수 확인 후 재기동. DAILY 는 다음 날 100건 윈도우로 가격·수급이 자동 복구되지만 **VALUATION 은 당일만 제공되므로 그날 안에(15:30 이후) `POST /DAILY {"force":true}`** 로 보충한다. 자정이 지났으면 본문 `{"endDate":"YYYY-MM-DD"}` 로 기준일을 지정한다 — 이때 VALUATION 은 SKIPPED(그날 스냅샷은 영구 결손, 다른 날짜로 저장하지 않는다).
 - **단계 결손 알림 대응(2026-09-13)**: run `metadata_json.steps[]` 의 FAILED(또는 failures 가 processed 에 비해 큰) 단계만 단독 잡으로 재실행한다 — INDEX→`INDEX_BACKFILL`, PRICE→다음 DAILY 자동(2일 이상은 `reload`), VALUATION→`VALUATION`(당일 한정), INVESTOR→`INVESTOR_BACKFILL`, MARKET_INVESTOR→`MARKET_INVESTOR_BACKFILL`, ETF_NAV→`ETF_NAV_BACKFILL`, STATS→`MARKET_STAT`, CA_HINT→다음 DAILY, VALIDATE→`VALIDATE`, DERIVED→`DERIVED_REFRESH`(본문 없음=증분), WEEKLY 의 DERIVED_FULL→`DERIVED_REFRESH {"force":true}`. 같은 단계가 매일 실패하면 원인은 코드·경로(예: 시장별 투자자 경로 추정값 §10)이므로 억제 장치 없이 매일 온다.
 
 ## 10. 실측이 필요한 항목 (실전 키 필요, 코드가 가정한 값)
@@ -203,7 +211,7 @@ enum 규약: stock 모듈의 public enum 은 모두 `EnumCode<String>`(hvy-commo
 | 투자자·재무 금액 단위 | **확인됨(2026-10-14/15)** — 종목·시장별 투자자 대금 모두 KIS 백만원 → 저장 시 ×1e6 원(§13·§14). 시장별 수량은 천주 그대로. 재무는 **억원** 그대로(2026-10-16 정정 — 삼성전자 202512 매출 3,336,059 = 333.6조, 백만원이면 3.3조. 주석 migrate `20261016_09`) | 종목: 삼성전자 10/13 외국인 -1,387,781 ↔ -1조3878억. 시장: KOSPI 10/13 외국인 -4,578,915 ↔ 뉴스 -4조5128억 |
 | 시가총액 `hts_avls` | 억원 → ×1e8 | `tb_stock_valuation_daily.market_cap` 대조 |
 | 마스터 `lstn_stcn` | **확인됨(2026-10-16)** — 천주(삼성전자 5,846,278 ↔ VALUATION 5,846,278,608 주). 천주 저장을 유지하고 주석만 정정(migrate `20261016_06`), 주 단위 정본은 `tb_stock_valuation_daily.listed_shares`. `capital` 도 헤더 표기(백만원)와 달리 원. 상폐 미지 종목의 `lstg_stqt`(주 추정)는 단위 혼재를 막기 위해 넣지 않는다 | migrate 06 끝의 "천주 가정 위반 행" SQL 이 0행 |
-| 예탁원 배정율 단위 | **확인됨(2026-10-16)** — 무상·유상 `fix_rate` 는 %(디바이스 187870 무상증자 100 = 1주당 1주, 권리락일 04-28 원주가 38,300→20,600). 주당 100주로 읽어 계수 0.0099 가 저장됐던 결함을 `CorporateActionMapper.percentToRatio`(÷100)·`AdjustFactorCalculator.MAX_ISSUE_RATIO`(20)·효력일 전후 원주가 검산(`AdjustFactorService.plausible`, 1.5배 밴드)으로 막고 migrate `20261016_03` 로 기존 행 보정. 감자 `reduce_cap_rate` 는 **미확정** | 감자: `SELECT e.ticker, e.effective_date, e.price_factor, (SELECT close_price FROM tb_stock_daily_price p WHERE p.ticker=e.ticker AND p.trade_date>=e.effective_date ORDER BY trade_date LIMIT 1) / NULLIF((SELECT close_price FROM tb_stock_daily_price p WHERE p.ticker=e.ticker AND p.trade_date<e.effective_date ORDER BY trade_date DESC LIMIT 1),0) AS observed FROM tb_stock_adjust_event e WHERE e.action_type='CAPITAL_REDUCTION' AND e.effective_date<=CURRENT_DATE` 로 observed/price_factor 가 1 근처인지 |
+| 예탁원 배정율 단위 | **확인됨(2026-10-16)** — 무상·유상 `fix_rate` 는 %(디바이스 187870 무상증자 100 = 1주당 1주, 권리락일 04-28 원주가 38,300→20,600). 주당 100주로 읽어 계수 0.0099 가 저장됐던 결함을 `CorporateActionMapper.percentToRatio`(÷100)·`AdjustFactorCalculator.MAX_ISSUE_RATIO`(20)·효력일 전후 원주가 검산(`AdjustFactorService.plausible`, 1.5배 밴드 — 분할·병합·감자는 2.6배, §7)으로 막고 migrate `20261016_03` 로 기존 행 보정. 감자 `reduce_cap_rate` 는 **미확정** | 감자: `SELECT e.ticker, e.effective_date, e.price_factor, (SELECT close_price FROM tb_stock_daily_price p WHERE p.ticker=e.ticker AND p.trade_date>=e.effective_date ORDER BY trade_date LIMIT 1) / NULLIF((SELECT close_price FROM tb_stock_daily_price p WHERE p.ticker=e.ticker AND p.trade_date<e.effective_date ORDER BY trade_date DESC LIMIT 1),0) AS observed FROM tb_stock_adjust_event e WHERE e.action_type='CAPITAL_REDUCTION' AND e.effective_date<=CURRENT_DATE` 로 observed/price_factor 가 1 근처인지 |
 | 수정계수 KIS 대조 창 | `verify()` 는 420일을 요청해도 KIS 가 최신 100캔들만 줘서 효력일이 ≈100거래일보다 오래된 이벤트는 비교 구간이 전부 효력일 이후 → 오차 0 → `verified=true` 로 **오판**할 수 있다(디바이스는 표본 20에 안 들어 false 로 남았을 뿐). 효력일 검산이 1차 방어선 | 후속: 표본을 "효력일 ≤ 오늘인 미검증 이벤트 보유 종목" 으로, 창을 [eff−60일, min(today, eff+80일)] 로 잡아 효력일을 걸치게 |
 | ksdinfo 연속조회 | CTS 승계 없이 tr_cont=N. **2026-09-09 실측: 전 종목 92일 청크가 30페이지 상한에 걸려 잘림(94회)** → 잘리면 기간 분할(상한 100). 페이지 크기·"같은 페이지 반복" 여부는 미확인 | `KisKsdInfoManualTest`(배당 2024Q1 3페이지 + 005930 2015~) 로그 → run 메타 `ksdRepeatedPages` 가 0 이 아니면 종목별 조회로 전환 필요 |
 | 해외 코드 `FX@KRW`, `SOX`, AMS 거래소 ETF | **확인됨(2026-09-08)** — yml 29심볼 전부 적재(82,805행, 2014-09~) | 심볼별 행 수가 극단적으로 적은 것만 재확인 |

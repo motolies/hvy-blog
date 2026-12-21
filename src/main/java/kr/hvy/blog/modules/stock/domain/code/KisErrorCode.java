@@ -23,6 +23,12 @@ public final class KisErrorCode {
    */
   public static final String BACKEND_TRANSIENT = "OPSQ0008";
 
+  /**
+   * KIS 코드가 아닌 내부 표지 — 데이터 API 호출 전에 접근토큰을 얻지 못했고 토큰 응답에 error_code 도 없을 때(네트워크·분산락·설정 누락·응답 형식 불명)
+   * 실패 테이블 kis_msg_cd 와 SystemicFailureGuard 집계 키로 쓴다. 토큰 응답에 error_code 가 있으면 그 코드를 그대로 쓴다.
+   */
+  public static final String TOKEN_ISSUE_FAILED = "TOKEN_ISSUE";
+
   /** 토큰 만료·유효하지 않은 토큰 계열 (커뮤니티 보고, 미검증) */
   private static final Set<String> TOKEN_INVALID_CODES = Set.of("EGW00121", "EGW00123");
 

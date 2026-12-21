@@ -22,7 +22,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 /**
- * 연속조회 결과 플래그: 상한 도달은 truncated, 동일 페이지 반복은 repeated(즉시 중단), 정상 종료는 둘 다 false.
+ * 연속조회 결과 플래그: 상한 도달은 truncated, 동일 페이지 반복은 repeated + truncated(즉시 중단, 남은 페이지 미수신), 정상 종료는 둘 다 false.
  * 2026-09-09 이전엔 상한에서 WARN 만 남기고 부분 목록을 돌려줘 예탁원 기업행사 잘림을 아무도 알 수 없었다.
  */
 class TrContPaginatorTest {
@@ -74,7 +74,7 @@ class TrContPaginatorTest {
   }
 
   @Test
-  @DisplayName("직전과 같은 페이지가 오면 그 페이지는 버리고 즉시 멈춘다 (상한까지 호출을 낭비하지 않는다)")
+  @DisplayName("직전과 같은 페이지가 오면 그 페이지는 버리고 즉시 멈춘다 (상한까지 호출을 낭비하지 않는다) — 남은 페이지를 못 받았으니 정상 종료가 아니라 잘림이다")
   void stopsOnRepeatedPage() {
     when(apiClient.get(anyString(), anyString(), anyMap(), any(), eq(KisKsdInfoResponse.class), any()))
         .thenReturn(response(page("A", "B"), "M"), response(page("A", "B"), "M"), response(page("C"), "M"));
@@ -84,7 +84,7 @@ class TrContPaginatorTest {
 
     assertThat(result.pageCount()).isEqualTo(1);
     assertThat(result.repeated()).isTrue();
-    assertThat(result.truncated()).isFalse();
+    assertThat(result.truncated()).as("다음 페이지(M)가 남았다고 했는데 받지 못했다 → 호출부가 기간을 나누게 잘림으로 알린다").isTrue();
     verify(apiClient, times(2)).get(anyString(), anyString(), anyMap(), any(), eq(KisKsdInfoResponse.class), any());
   }
 

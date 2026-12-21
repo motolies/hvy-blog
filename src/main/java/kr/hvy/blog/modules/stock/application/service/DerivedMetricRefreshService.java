@@ -92,12 +92,20 @@ public class DerivedMetricRefreshService implements CollectJob {
   }
 
   /**
-   * 순서대로 갱신하고 소요 시간을 메타데이터에 남긴다.
+   * 순서대로 갱신하고 소요 시간을 메타데이터에 남긴다. 전체를 파생 갱신 락({@link DerivedViewRefresher#withRefreshLock}) 안에서 돌려
+   * 다른 잡 유형의 파생 갱신(DERIVED_REFRESH·DAILY·WEEKLY·ADJUST_FACTOR)과 겹치지 않게 한다.
    *
    * @param metricFrom 지표 재계산 하한 (null 이면 전체)
    * @return 갱신한 객체 수
    */
   int refreshAll(CollectExecution execution, LocalDate metricFrom) {
+    return viewRefresher.withRefreshLock(() -> refreshAllLocked(execution, metricFrom));
+  }
+
+  /**
+   * 락을 잡은 상태에서의 갱신 본체.
+   */
+  private int refreshAllLocked(CollectExecution execution, LocalDate metricFrom) {
     KisProperties.Derived derived = properties.getDerived();
     Map<String, Object> timings = new LinkedHashMap<>();
     long total = 0;

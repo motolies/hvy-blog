@@ -110,6 +110,27 @@ class StockMarketInvestorCollectServiceTest {
   }
 
   @Test
+  @DisplayName("응답이 기준일을 무시하고 더 뒤 날짜만 주면(커서 미전진) 같은 날을 반복 호출하지 않고 FAILED·부분 실패로 멈춘다")
+  void stopsWhenCursorDoesNotAdvance() {
+    when(port.fetchMarketInvestorDaily(eq(MarketType.KOSPI), any(), any())).thenAnswer(inv -> {
+      LocalDate day = inv.getArgument(1);
+      calledDays.add(day);
+      if (calledDays.size() > 20) {
+        throw new IllegalStateException("테스트 안전장치: 같은 날 반복 호출(무한 루프)"); // 회귀 시 무한 루프 대신 이 실패로 끝난다
+      }
+      return List.of(row(D5)); // 어떤 기준일을 줘도 최신 1일만
+    });
+    CollectExecution exec = execution(D1, D5);
+
+    service.execute(exec);
+
+    assertThat(calledDays).as("D5 는 정상 1회, D4 요청에 D5 가 오면 중단").containsExactly(D5, D4);
+    assertThat(kospi.getStatus()).isEqualTo(CheckpointStatus.FAILED);
+    assertThat(kospi.getErrorMessage()).contains("커서 미전진");
+    assertThat(exec.failures()).extracting(CollectExecution.CollectFailure::target).containsExactly("KOSPI");
+  }
+
+  @Test
   @DisplayName("영업일 집합이 비어 있으면 INDEX_BACKFILL 선행을 요구한다")
   void requiresTradingCalendar() {
     when(indexWriter.tradeDates(eq("0001"), any(), any())).thenReturn(List.of());

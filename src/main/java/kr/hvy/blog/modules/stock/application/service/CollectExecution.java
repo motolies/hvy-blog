@@ -185,6 +185,10 @@ public final class CollectExecution {
     return isCancelRequested(true);
   }
 
+  /**
+   * 취소 여부 조회 본체. 조회가 DB 오류로 실패하면 "취소 아님"으로 보고 계속한다 — 취소 확인은 보조 경로라
+   * 순단 한 번이 단계 전체를 FAILED 로 만들거나 오케스트레이터의 종료 기록을 건너뛰게 하면 안 된다(2026-12). 다음 확인에서 다시 본다.
+   */
   private boolean isCancelRequested(boolean fresh) {
     if (canceled) {
       return true;
@@ -194,11 +198,15 @@ public final class CollectExecution {
       return false;
     }
     lastCancelCheck = now;
-    if (runService.isCancelRequested(run.getRunId())) {
-      canceled = true;
-    } else if (parentRunId != null && runService.isCancelRequested(parentRunId)) {
-      canceled = true;
-      canceledByParent = true;
+    try {
+      if (runService.isCancelRequested(run.getRunId())) {
+        canceled = true;
+      } else if (parentRunId != null && runService.isCancelRequested(parentRunId)) {
+        canceled = true;
+        canceledByParent = true;
+      }
+    } catch (RuntimeException e) {
+      log.warn("취소 여부 확인 실패 — 취소 아님으로 보고 계속: runId={}, cause={}", run.getRunId(), e.toString());
     }
     return canceled;
   }

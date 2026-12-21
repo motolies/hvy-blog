@@ -4,6 +4,7 @@ import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Optional;
 import kr.hvy.blog.modules.stock.domain.model.IndexDailyRow;
 import lombok.RequiredArgsConstructor;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -50,6 +51,25 @@ public class MarketIndexWriter {
     return jdbcTemplate.query(
         "SELECT trade_date FROM tb_stock_index_daily WHERE index_code = ? AND trade_date BETWEEN ? AND ? ORDER BY trade_date DESC",
         (rs, i) -> rs.getObject(1, LocalDate.class), indexCode, from, to);
+  }
+
+  /**
+   * 그날 실제 거래가 있었는지(vw_stock_market_calendar = KOSPI 종합 0001 일봉 날짜 집합). 뷰가 덮는 구간 [최소, 최대] 밖이면 empty —
+   * 수집 시작 이전이거나 아직 수집되지 않은 날이라 판정 근거가 없다(호출자가 휴장일 테이블 규칙으로 폴백). 구간 안에서 행이 없으면 false(휴장).
+   * MIN·MAX·EXISTS 모두 (index_code, trade_date) 인덱스로 끝난다.
+   */
+  public Optional<Boolean> tradedOnCalendar(LocalDate date) {
+    return jdbcTemplate.queryForObject(
+        "SELECT (SELECT MIN(trade_date) FROM vw_stock_market_calendar), (SELECT MAX(trade_date) FROM vw_stock_market_calendar), "
+            + "EXISTS (SELECT 1 FROM vw_stock_market_calendar WHERE trade_date = ?)",
+        (rs, i) -> {
+          LocalDate min = rs.getObject(1, LocalDate.class);
+          LocalDate max = rs.getObject(2, LocalDate.class);
+          if (min == null || max == null || date.isBefore(min) || date.isAfter(max)) {
+            return Optional.<Boolean>empty();
+          }
+          return Optional.of(rs.getBoolean(3));
+        }, date);
   }
 
   /**

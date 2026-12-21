@@ -40,6 +40,8 @@ class DerivedMetricRefreshServiceTest {
     when(refresher.refresh(anyString(), anyBoolean(), any(), any())).thenReturn(10L);
     when(refresher.recomputeDailyMetric(any(), any(), any(), any())).thenReturn(1234);
     when(refresher.corrections(any(), any(), any())).thenReturn(new DerivedViewRefresher.CorrectionRange(null, 0));
+    // 파생 갱신 락은 받은 작업을 그대로 실행한다(락 자체는 StockDerivedPgTest 가 실제 PG 로 검증)
+    when(refresher.withRefreshLock(any())).thenAnswer(inv -> inv.<java.util.function.Supplier<?>>getArgument(0).get());
   }
 
   @Test

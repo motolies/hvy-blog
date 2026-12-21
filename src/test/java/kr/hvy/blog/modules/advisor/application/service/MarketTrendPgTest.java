@@ -97,7 +97,8 @@ class MarketTrendPgTest {
     properties.getTrend().setBullThreshold(1);
     properties.getTrend().setBearThreshold(-1);
     trends = new MarketTrendService(named, properties);
-    scoring = new AdviceScoringService(named, mock(ScoreWriter.class), properties, mock(kr.hvy.blog.modules.advisor.repository.jdbc.MorningCheckWriter.class));
+    scoring = new AdviceScoringService(named, mock(ScoreWriter.class), properties, mock(kr.hvy.blog.modules.advisor.repository.jdbc.MorningCheckWriter.class),
+        new org.springframework.jdbc.datasource.DataSourceTransactionManager(ds));
   }
 
   @Test

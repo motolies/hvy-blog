@@ -32,6 +32,8 @@ public class KisApiClient {
   private static final long BASE_BACKOFF_MILLIS = 500L;
   private static final long MAX_BACKOFF_MILLIS = 30_000L;
   private static final long JITTER_MILLIS = 250L;
+  /** tb_stock_kis_api_failure.kis_msg_cd 길이 */
+  private static final int MSG_CD_LIMIT = 20;
 
   private final RestClient kisRestClient;
   private final KisProperties properties;
@@ -60,9 +62,12 @@ public class KisApiClient {
    * GET 호출. 재시도 정책:
    * <ul>
    *   <li>EGW00201(초당 한도) → 리미터 하향 후 1초 대기, 최대 {@value #MAX_ATTEMPTS}회</li>
-   *   <li>5xx / 네트워크 오류 / OPSQ0008(백엔드 일시 장애, HTTP 200) → 지수 백오프(0.5s→…, 상한 30s) + 지터</li>
+   *   <li>5xx / 네트워크 오류 / OPSQ0008(백엔드 일시 장애, HTTP 200) / HTTP 200 인데 rt_cd 를 읽을 수 없는 본문(점검 페이지 등 JSON 아님)
+   *       → 지수 백오프(0.5s→…, 상한 30s) + 지터</li>
    *   <li>401 / 토큰 무효 코드 → 강제 재발급 후 1회만 재시도</li>
    *   <li>rt_cd != "0" 업무 오류, 기타 4xx → 즉시 실패</li>
+   *   <li>접근토큰을 얻지 못함(발급 실패·발급 억제 중) → 이 호출을 즉시 실패로 기록(재시도 불가, msg_cd = 토큰 error_code 또는 TOKEN_ISSUE).
+   *       재발급 억제는 {@link KisTokenManager} 가 맡아 대상마다 토큰 엔드포인트를 다시 두드리지 않는다</li>
    * </ul>
    *
    * @param trCont 연속조회 요청 헤더 (최초 공백, 다음 페이지 N)
@@ -74,7 +79,12 @@ public class KisApiClient {
 
     for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       rateLimiter.acquire();
-      String token = tokenManager.getAccessToken();
+      String token;
+      try {
+        token = tokenManager.getAccessToken();
+      } catch (KisTokenException e) {
+        throw failToken(context, trId, params, attempt, e);
+      }
 
       RawResponse raw;
       try {
@@ -113,12 +123,22 @@ public class KisApiClient {
             throw fail(context, trId, params, raw, attempt, false, "토큰 재발급 후에도 인증 실패", null);
           }
           log.warn("KIS 토큰 무효 응답 → 강제 재발급: trId={}, status={}, msgCd={}", trId, raw.status(), raw.msgCd());
-          tokenManager.forceRefresh();
+          try {
+            tokenManager.forceRefresh();
+          } catch (KisTokenException e) {
+            throw failToken(context, trId, params, attempt, e);
+          }
           tokenRefreshed = true;
         }
         case SERVER_ERROR -> {
           if (attempt == MAX_ATTEMPTS) {
-            throw fail(context, trId, params, raw, attempt, true, "KIS 서버 오류 재시도 소진", null);
+            throw fail(context, trId, params, raw, attempt, true,
+                isUnreadableSuccess(raw) ? "KIS 비정상 응답(HTTP 2xx 인데 rt_cd 없음) 재시도 소진" : "KIS 서버 오류 재시도 소진", null);
+          }
+          if (isUnreadableSuccess(raw) && attempt == 1) {
+            // 점검 시간대엔 대상마다 반복되므로 첫 시도만 남긴다(최종 실패는 실패 테이블에 본문과 함께 남는다)
+            log.warn("KIS HTTP {} 응답에 rt_cd 가 없어(JSON 아님) 재시도: trId={}, target={}, body={}", raw.status(), trId, context.targetKey(),
+                StringUtils.abbreviate(raw.body(), 120));
           }
           backoff(attempt);
         }
@@ -176,14 +196,22 @@ public class KisApiClient {
     if (raw.status() == HttpStatus.UNAUTHORIZED.value() || KisErrorCode.isTokenInvalid(raw.msgCd())) {
       return Outcome.TOKEN_INVALID;
     }
-    if (raw.status() >= 500 || KisErrorCode.isBackendTransient(raw.msgCd())) {
-      // OPSQ0008 은 HTTP 200 으로 오는 백엔드 일시 장애라 서버 오류와 같은 백오프 재시도에 태운다
+    if (raw.status() >= 500 || KisErrorCode.isBackendTransient(raw.msgCd()) || isUnreadableSuccess(raw)) {
+      // OPSQ0008 은 HTTP 200 으로 오는 백엔드 일시 장애라 서버 오류와 같은 백오프 재시도에 태운다.
+      // HTTP 200 인데 rt_cd 를 읽을 수 없는 본문(점검 안내 HTML 등)도 업무 오류가 아니라 일시 장애로 본다
       return Outcome.SERVER_ERROR;
     }
     if (raw.status() >= 200 && raw.status() < 300) {
       return "0".equals(raw.rtCd()) ? Outcome.SUCCESS : Outcome.BUSINESS_ERROR;
     }
     return Outcome.CLIENT_ERROR;
+  }
+
+  /**
+   * HTTP 2xx 인데 봉투의 rt_cd 를 읽지 못했는지(본문이 JSON 이 아니거나 rt_cd 가 없음). 모든 KIS 시세 응답은 rt_cd 를 싣는다.
+   */
+  private static boolean isUnreadableSuccess(RawResponse raw) {
+    return raw.status() >= 200 && raw.status() < 300 && StringUtils.isBlank(raw.rtCd());
   }
 
   private <T> T parse(RawResponse raw, Class<T> type, String trId, Map<String, String> params,
@@ -200,15 +228,29 @@ public class KisApiClient {
    */
   private KisApiException fail(KisCallContext context, String trId, Map<String, String> params, RawResponse raw,
       int attempt, boolean retryable, String reason, Throwable cause) {
+    return fail(context, trId, params, raw == null ? null : raw.status(), raw == null ? null : raw.rtCd(), raw == null ? null : raw.msgCd(),
+        raw == null ? null : raw.body(), attempt, retryable, reason, cause);
+  }
+
+  /**
+   * 응답 요약 대신 상태·코드·본문을 직접 받아 최종 실패를 기록하고 예외를 만든다.
+   */
+  private KisApiException fail(KisCallContext context, String trId, Map<String, String> params, Integer status, String rtCd, String msgCd,
+      String body, int attempt, boolean retryable, String reason, Throwable cause) {
     context.stats().getApiFails().incrementAndGet();
-    Integer status = raw == null ? null : raw.status();
-    String rtCd = raw == null ? null : raw.rtCd();
-    String msgCd = raw == null ? null : raw.msgCd();
-    failureRecorder.record(context, trId, String.valueOf(params), status, rtCd, msgCd,
-        raw == null ? null : raw.body(), attempt);
+    failureRecorder.record(context, trId, String.valueOf(params), status, rtCd, msgCd, body, attempt);
     String message = String.format("[%s] %s (target=%s, status=%s, rt_cd=%s, msg_cd=%s)",
         trId, reason, context.targetKey(), status, rtCd, msgCd);
     return new KisApiException(trId, status, rtCd, msgCd, retryable, message, cause);
+  }
+
+  /**
+   * 접근토큰을 얻지 못해 데이터 API 를 부르지 못한 호출을 실패로 기록한다. 실패 테이블의 tr_id·대상은 이 호출의 것, HTTP 상태·본문은 토큰 엔드포인트의 것,
+   * msg_cd 는 토큰 응답 error_code(없으면 {@link KisErrorCode#TOKEN_ISSUE_FAILED})다. 재시도 불가로 돌려 SystemicFailureGuard 가 같은 코드로 집계한다.
+   */
+  private KisApiException failToken(KisCallContext context, String trId, Map<String, String> params, int attempt, KisTokenException e) {
+    String msgCd = StringUtils.left(StringUtils.defaultIfBlank(e.getErrorCode(), KisErrorCode.TOKEN_ISSUE_FAILED), MSG_CD_LIMIT);
+    return fail(context, trId, params, e.getHttpStatus(), null, msgCd, e.getResponseBody(), attempt, false, "접근토큰 획득 실패: " + e.getMessage(), e);
   }
 
   private void backoff(int attempt) {

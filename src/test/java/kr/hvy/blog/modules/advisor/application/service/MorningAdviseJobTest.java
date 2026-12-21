@@ -64,6 +64,7 @@ class MorningAdviseJobTest {
   private final GlobalLinkService links = mock(GlobalLinkService.class);
   private final MarketJudgeClient judge = mock(MarketJudgeClient.class);
   private final AdvisorNotifier notifier = mock(AdvisorNotifier.class);
+  private final RecordingTransactionManager tx = new RecordingTransactionManager();
 
   private final LocalDate base = LocalDate.of(2026, 9, 24); // 목요일 저녁 판단
   private final LocalDate today = LocalDate.of(2026, 9, 25); // 금요일 07:40
@@ -148,6 +149,24 @@ class MorningAdviseJobTest {
     verify(promptInputs).upsert(any());
     verify(adviceWriter).markPublished(eq(901L), any());
     assertThat(execution.metadata("drop")).isEqualTo(1);
+    assertThat(tx.committed).as("SAVE 는 한 트랜잭션").isEqualTo(1);
+    assertThat(execution.decideStatus()).isEqualTo(kr.hvy.blog.modules.advisor.domain.code.AdvisorStatus.SUCCESS);
+  }
+
+  @Test
+  @DisplayName("발행 실패면 run 이 PARTIAL(→ #hvy-notify)이고 published_at 을 찍지 않는다. SAVE 중 픽 저장이 실패하면 롤백되고 잡은 예외로 끝난다")
+  void publishFailurePartialAndSaveRollback() {
+    when(notifier.publish(any())).thenReturn(false);
+    AdvisorExecution execution = execution();
+    job(at0740).execute(execution);
+    assertThat(execution.decideStatus()).isEqualTo(kr.hvy.blog.modules.advisor.domain.code.AdvisorStatus.PARTIAL);
+    assertThat(execution.warnings()).anyMatch(w -> w.contains("아침 재판정 Slack 발행 실패"));
+    verify(adviceWriter, org.mockito.Mockito.never()).markPublished(org.mockito.ArgumentMatchers.anyLong(), any());
+
+    when(adviceWriter.insertPicks(eq(901L), any())).thenThrow(new IllegalStateException("픽 저장 실패"));
+    org.assertj.core.api.Assertions.assertThatThrownBy(() -> job(at0740).execute(execution())).hasMessage("픽 저장 실패");
+    assertThat(tx.rolledBack).isEqualTo(1);
+    assertThat(tx.committed).as("첫 실행의 커밋 1건뿐").isEqualTo(1);
   }
 
   @Test
@@ -289,7 +308,7 @@ class MorningAdviseJobTest {
 
   private MorningAdviseJob job(Instant now) {
     return new MorningAdviseJob(properties, calendar, adviceWriter, promptInputs, morningChecks, links, new PromptResources(), judge, notifier,
-        clockProvider(now));
+        clockProvider(now), tx);
   }
 
   @SuppressWarnings("unchecked")

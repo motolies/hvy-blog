@@ -1,5 +1,7 @@
 package kr.hvy.blog.modules.advisor.application.service;
 
+import java.time.Duration;
+import java.time.LocalTime;
 import kr.hvy.blog.modules.advisor.domain.code.PickDirection;
 import kr.hvy.blog.modules.advisor.domain.code.PickNoteClass;
 
@@ -8,8 +10,10 @@ import kr.hvy.blog.modules.advisor.domain.code.PickNoteClass;
  * <ul>
  *   <li>sinceOpen = 현재가/시가 − 1 — 픽 진입 규약(D+1 시가)과 정합하는 1차 지표. gap = 시가/기준가 − 1 은 기록만(MORNING 축)</li>
  *   <li>excess: 지수 시가가 있으면 OPEN 기준 sinceOpen − benchSinceOpen, 없으면 PREV_CLOSE 기준 (changeRate − benchRate)/100 으로 폴백</li>
- *   <li>σ: OPEN 기준은 vol20 × √(3/6.5) — 일 σ 를 개장 후 3시간 스케일로, PREV_CLOSE 기준은 vol20 (하루 스케일, 보수적). z = excess/σ, zMove = move/σ.
- *       vol20 은 후보 feature_json 의 vol20d(CandidateScreeningService.FEATURE_VOL20D) 값이다</li>
+ *   <li>σ: OPEN 기준은 vol20 × √(경과/6.5) — 일 σ 를 개장 후 12:00 까지의 경과 시간 스케일로(정규 09:00 개장이면 √(3/6.5)), PREV_CLOSE 기준은 vol20
+ *       (하루 스케일, 보수적). z = excess/σ, zMove = move/σ. vol20 은 후보 feature_json 의 vol20d(CandidateScreeningService.FEATURE_VOL20D) 값이다.
+ *       10:00 개장일(연중 첫 거래일·수능일)은 경과가 2시간이라 √(2/6.5) — 고정 3시간으로 두면 σ 가 √1.5 ≈ 1.22배 커서 z 가 약 0.82배로 과소했다
+ *       (2026-12-21, FLAT 이 늘어 회고가 빠진다)</li>
  *   <li>classify: |z| 가 임계 미만이어도 픽 자체가 −임계σ 이상 빠졌으면(지수와 같이 빠짐) MARKET_DRAG, 아니면 FLAT. AVOID 는 부호 반전.
  *       지수 대비 뒤처진 하락은 "하락분의 절반 이상이 지수로 설명" 이면 MARKET_DRAG</li>
  * </ul>
@@ -21,8 +25,16 @@ final class PickDeviation {
   static final String BASIS_OPEN = "OPEN";
   /** 초과 기준: 전일 종가 (지수 시가가 없을 때 폴백) */
   static final String BASIS_PREV_CLOSE = "PREV_CLOSE";
+  /** 정규 개장 시각(KST) */
+  static final LocalTime REGULAR_OPEN = LocalTime.of(9, 0);
+  /** 지연 개장 시각(KST) — 연중 첫 거래일·수능일 */
+  static final LocalTime LATE_OPEN = LocalTime.of(10, 0);
+  /** 정규 점검 시각(KST) — 스케줄 12:00. σ 스케일의 경과 시간 끝점 */
+  static final LocalTime CHECK_TIME = LocalTime.of(12, 0);
+  /** 정규장 길이(시간) — 일 σ(ret_1d) 가 덮는 시간 */
+  static final double SESSION_HOURS = 6.5;
   /** 개장(09:00)→12:00 3시간 / 정규장 6.5시간 — 일 σ 를 반나절 σ 로 줄이는 시간 스케일 √(3/6.5) */
-  static final double HALF_DAY_SCALE = Math.sqrt(3.0 / 6.5);
+  static final double HALF_DAY_SCALE = openScale(REGULAR_OPEN);
 
   /** 지수 대비 초과(소수)와 그 기준 */
   record Excess(double value, String basis) {
@@ -59,27 +71,39 @@ final class PickDeviation {
   }
 
   /**
-   * 기준에 맞는 σ: OPEN 은 vol20 × √(3/6.5)(반나절), PREV_CLOSE 는 vol20(하루). vol20(후보 feature_json.vol20d)이 없거나 0 이하면 null.
+   * 개장 시각부터 정규 점검 시각(12:00)까지 경과한 시간으로 일 σ 를 줄이는 스케일 √(경과/6.5). 09:00 개장이면 √(3/6.5), 10:00 개장이면 √(2/6.5).
+   * 개장이 점검 시각 이후거나 null 이면 정규 개장으로 본다.
    */
-  static Double sigma(String basis, Double vol20) {
+  static double openScale(LocalTime marketOpen) {
+    LocalTime open = marketOpen == null || !marketOpen.isBefore(CHECK_TIME) ? REGULAR_OPEN : marketOpen;
+    double elapsedHours = Duration.between(open, CHECK_TIME).toMinutes() / 60.0;
+    return Math.sqrt(elapsedHours / SESSION_HOURS);
+  }
+
+  /**
+   * 기준에 맞는 σ: OPEN 은 vol20 × openScale(개장 후 12:00 까지), PREV_CLOSE 는 vol20(하루). vol20(후보 feature_json.vol20d)이 없거나 0 이하면 null.
+   *
+   * @param openScale {@link #openScale} — 그날 개장 시각의 시간 스케일
+   */
+  static Double sigma(String basis, Double vol20, double openScale) {
     if (basis == null || vol20 == null || vol20 <= 0 || Double.isNaN(vol20)) {
       return null;
     }
-    return BASIS_OPEN.equals(basis) ? vol20 * HALF_DAY_SCALE : vol20;
+    return BASIS_OPEN.equals(basis) ? vol20 * openScale : vol20;
   }
 
   /**
    * 초과를 후보 vol20(ret_1d σ, 소수)으로 정규화한 z = excess / σ(basis). vol20 이 없으면 null.
    */
-  static Double z(Excess excess, Double vol20) {
-    return excess == null ? null : zOf(excess.value(), excess.basis(), vol20);
+  static Double z(Excess excess, Double vol20, double openScale) {
+    return excess == null ? null : zOf(excess.value(), excess.basis(), vol20, openScale);
   }
 
   /**
    * 임의 등락(소수)을 같은 σ(basis) 로 정규화한다 — 픽 자체 등락의 zMove 계산용. 값·σ 가 없으면 null.
    */
-  static Double zOf(Double value, String basis, Double vol20) {
-    Double s = sigma(basis, vol20);
+  static Double zOf(Double value, String basis, Double vol20, double openScale) {
+    Double s = sigma(basis, vol20, openScale);
     return value == null || s == null ? null : value / s;
   }
 

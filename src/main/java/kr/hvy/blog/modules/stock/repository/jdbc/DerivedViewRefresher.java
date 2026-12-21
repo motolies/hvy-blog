@@ -1,12 +1,15 @@
 package kr.hvy.blog.modules.stock.repository.jdbc;
 
 import java.math.BigDecimal;
+import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.List;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -28,6 +31,8 @@ public class DerivedViewRefresher {
   private static final Pattern WORK_MEM = Pattern.compile("^[1-9][0-9]*(kB|MB|GB)$");
   /** "전체" 를 뜻하는 하한 */
   private static final LocalDate EPOCH = LocalDate.of(1900, 1, 1);
+  /** 파생 갱신 직렬화용 세션 advisory lock 키(고정값, ASCII "STKDRV") — {@link #withRefreshLock} */
+  static final long REFRESH_LOCK_KEY = 0x53544B445256L;
 
   /**
    * 종목 일별 지표 계산식의 단일 출처. 입력 하한(?1)부터 읽어 기록 하한(?2) 이후 행만 쓰고, 값이 같은 행은 IS DISTINCT FROM 으로 UPDATE 를 건너뛴다.
@@ -271,6 +276,64 @@ public class DerivedViewRefresher {
   @FunctionalInterface
   private interface SessionWork<T> {
     T run(Statement statement) throws SQLException;
+  }
+
+  /**
+   * 파생 갱신(수정계수 MV·지표 테이블·지표 MV)을 DB 전역으로 직렬화한다. DERIVED_REFRESH 와 DAILY·WEEKLY 의 파생 단계는 잡 유형이 달라
+   * run 배제가 서로를 막지 못한다 — 겹치면 같은 지표 행을 다른 순서로 UPSERT 해 교착이 나거나 같은 MV 를 이중 갱신할 수 있다(2026-12 정적 분석).
+   * <p>
+   * 갱신은 한 트랜잭션이 아니므로(REFRESH … CONCURRENTLY 는 트랜잭션 블록 안에서 못 돌고 객체마다 자동 커밋) pg_advisory_xact_lock 은 못 쓴다.
+   * 세션 락은 풀 커넥션에 남기 쉬우므로 락 전용 커넥션 하나를 이 메서드 동안 붙잡아 같은 커넥션에서 획득·해제한다(작업은 다른 풀 커넥션에서 돈다).
+   * 다른 갱신이 잡고 있으면 끝날 때까지 기다린다. 중첩 호출하면 다른 커넥션끼리라 스스로 교착하므로 진입점(잡 단계)에서만 부른다.
+   */
+  public <T> T withRefreshLock(Supplier<T> work) {
+    return jdbcTemplate.execute((Connection connection) -> {
+      acquireRefreshLock(connection);
+      try {
+        return work.get();
+      } finally {
+        releaseRefreshLock(connection);
+      }
+    });
+  }
+
+  /**
+   * 락 커넥션에서 파생 갱신 락을 얻는다. 바로 못 얻으면 대기 사실을 남기고 블로킹 획득한다.
+   */
+  private static void acquireRefreshLock(Connection connection) throws SQLException {
+    try (Statement statement = connection.createStatement()) {
+      if (queryBoolean(statement, "SELECT pg_try_advisory_lock(" + REFRESH_LOCK_KEY + ")")) {
+        return;
+      }
+      long started = System.currentTimeMillis();
+      log.info("다른 파생 갱신이 진행 중 — 끝날 때까지 대기(advisory lock {})", REFRESH_LOCK_KEY);
+      statement.execute("SELECT pg_advisory_lock(" + REFRESH_LOCK_KEY + ")");
+      log.info("파생 갱신 락 획득: {}ms 대기", System.currentTimeMillis() - started);
+    }
+  }
+
+  /**
+   * 같은 커넥션에서 락을 놓는다. 해제 문이 실패하면(커넥션 이상) 커넥션을 끊어 세션 종료로 락이 풀리게 한다 — 풀에 락 든 세션이 돌아가지 않게.
+   */
+  private static void releaseRefreshLock(Connection connection) {
+    try (Statement statement = connection.createStatement()) {
+      if (!queryBoolean(statement, "SELECT pg_advisory_unlock(" + REFRESH_LOCK_KEY + ")")) {
+        log.warn("파생 갱신 락 해제 결과 false — 이 세션이 락을 갖고 있지 않았습니다");
+      }
+    } catch (SQLException e) {
+      log.error("파생 갱신 락 해제 실패 — 커넥션을 끊어 세션 종료로 락을 놓습니다", e);
+      try {
+        connection.abort(Runnable::run);
+      } catch (SQLException | RuntimeException abortError) {
+        log.error("락 커넥션 끊기 실패", abortError);
+      }
+    }
+  }
+
+  private static boolean queryBoolean(Statement statement, String sql) throws SQLException {
+    try (ResultSet rs = statement.executeQuery(sql)) {
+      return rs.next() && rs.getBoolean(1);
+    }
   }
 
   /**

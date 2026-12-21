@@ -1,17 +1,22 @@
 package kr.hvy.blog.modules.stock.repository.jdbc;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.within;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import kr.hvy.blog.modules.stock.domain.code.CorporateActionSource;
 import kr.hvy.blog.modules.stock.domain.code.CorporateActionType;
 import kr.hvy.blog.modules.stock.domain.model.AdjustEventRow;
 import kr.hvy.blog.modules.stock.domain.model.CorporateActionRow;
 import kr.hvy.blog.modules.stock.domain.model.DailyPriceRow;
+import kr.hvy.blog.modules.stock.domain.model.IndexDailyRow;
 import kr.hvy.blog.modules.stock.domain.model.InvestorDailyRow;
 import kr.hvy.blog.modules.stock.domain.model.MarketClock;
 import kr.hvy.blog.modules.stock.domain.model.ValuationRow;
@@ -20,6 +25,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.postgresql.PostgreSQLContainer;
@@ -200,5 +206,80 @@ class StockDerivedPgTest {
     assertThat(valuationWriter.upsert(valuation)).isZero();
     Long cap = jdbc.queryForObject("SELECT market_cap FROM tb_stock_valuation_daily WHERE ticker = ?", Long.class, TICKER);
     assertThat(cap).isEqualTo(400_000_000_000_000L);
+  }
+
+  @Test
+  @DisplayName("파생 갱신 락: 다른 커넥션의 두 번째 갱신은 첫 번째가 끝날 때까지 들어가지 못하고, 작업이 예외로 끝나도 같은 세션에서 해제된다")
+  void refreshLockSerializesAndReleasesOnSameSession() throws Exception {
+    SingleConnectionDataSource single = new SingleConnectionDataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(),
+        POSTGRES.getPassword(), true);
+    try {
+      // 세션이 살아 있는(풀처럼 재사용되는) 커넥션이라 해제를 빠뜨리면 pg_locks 에 남는다
+      DerivedViewRefresher pooled = new DerivedViewRefresher(new JdbcTemplate(single));
+      assertThatThrownBy(() -> pooled.withRefreshLock(() -> {
+        throw new IllegalStateException("갱신 실패");
+      })).isInstanceOf(IllegalStateException.class).hasMessage("갱신 실패");
+      assertThat(grantedAdvisoryLocks()).isZero();
+
+      DerivedViewRefresher other = new DerivedViewRefresher(jdbc);
+      CountDownLatch holding = new CountDownLatch(1);
+      CountDownLatch release = new CountDownLatch(1);
+      AtomicBoolean secondEntered = new AtomicBoolean();
+      Thread first = Thread.ofVirtual().start(() -> pooled.withRefreshLock(() -> {
+        holding.countDown();
+        awaitQuietly(release);
+        return null;
+      }));
+      assertThat(holding.await(10, TimeUnit.SECONDS)).isTrue();
+      Thread second = Thread.ofVirtual().start(() -> other.withRefreshLock(() -> {
+        secondEntered.set(true);
+        return null;
+      }));
+      Thread.sleep(700);
+      assertThat(secondEntered).as("첫 갱신이 락을 잡은 동안 두 번째는 대기").isFalse();
+      assertThat(grantedAdvisoryLocks()).isEqualTo(1);
+
+      release.countDown();
+      first.join(10_000);
+      second.join(10_000);
+      assertThat(secondEntered).isTrue();
+      assertThat(grantedAdvisoryLocks()).isZero();
+    } finally {
+      single.destroy();
+    }
+  }
+
+  @Test
+  @DisplayName("실제 거래일 판정: 0001 일봉이 덮는 구간 안이면 행 유무(휴장 false), 구간 밖(수집 이전·이후)은 empty")
+  void tradedOnCalendar() {
+    jdbc.update("TRUNCATE tb_stock_index_daily");
+    MarketIndexWriter indexWriter = new MarketIndexWriter(support, jdbc);
+    LocalDate mon = LocalDate.of(2026, 12, 14);
+    assertThat(indexWriter.tradedOnCalendar(mon)).as("행이 하나도 없으면 판정 근거 없음").isEmpty();
+    indexWriter.upsert(List.of(indexRow("0001", mon), indexRow("0001", mon.plusDays(2)), indexRow("1001", mon.plusDays(1))));
+
+    assertThat(indexWriter.tradedOnCalendar(mon)).contains(true);
+    assertThat(indexWriter.tradedOnCalendar(mon.plusDays(1))).as("화요일 임시공휴일 — KOSPI 0001 행 없음(1001 은 무관)").contains(false);
+    assertThat(indexWriter.tradedOnCalendar(mon.plusDays(2))).contains(true);
+    assertThat(indexWriter.tradedOnCalendar(mon.minusDays(1))).as("수집 시작 이전").isEmpty();
+    assertThat(indexWriter.tradedOnCalendar(mon.plusDays(3))).as("최신 수집일 이후").isEmpty();
+  }
+
+  private static IndexDailyRow indexRow(String code, LocalDate date) {
+    BigDecimal close = new BigDecimal("2600");
+    return new IndexDailyRow(code, date, close, close, close, close, 1L, 1L, null);
+  }
+
+  private int grantedAdvisoryLocks() {
+    Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND granted", Integer.class);
+    return count == null ? 0 : count;
+  }
+
+  private static void awaitQuietly(CountDownLatch latch) {
+    try {
+      latch.await(30, TimeUnit.SECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
   }
 }

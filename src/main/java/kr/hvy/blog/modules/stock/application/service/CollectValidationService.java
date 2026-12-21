@@ -52,6 +52,14 @@ public class CollectValidationService implements CollectJob {
       return rowDiffRatio.compareTo(ROW_DIFF_WARN) > 0;
     }
 
+    /**
+     * 활성 종목이 있는데 당일 일봉이 한 건도 없다 — PRICE 단계가 통째로 빠진 것이다(2026-12 이전엔 행 수 경고가 priceCount&gt;0 조건이라
+     * 이 경우만 error 로 못 올라갔다).
+     */
+    public boolean noPrices() {
+      return priceCount == 0 && activeCount > 0;
+    }
+
     public Map<String, Object> toMetadata() {
       Map<String, Object> map = new LinkedHashMap<>();
       map.put("tradeDate", tradeDate.toString());
@@ -85,14 +93,16 @@ public class CollectValidationService implements CollectJob {
   }
 
   /**
-   * 검증을 수행하고 결과를 run 메타데이터·Slack 에 남긴다. 행 수 경고는 #hvy-error, 그 외 문제는 #hvy-notify.
+   * 검증을 수행하고 결과를 run 메타데이터·Slack 에 남긴다. 당일 일봉 0건(활성 종목 있음)·행 수 경고는 #hvy-error, 그 외 문제는 #hvy-notify.
    */
   public ValidationReport validate(CollectExecution execution, LocalDate tradeDate) {
     ValidationReport report = inspect(tradeDate);
     execution.putMetadata("validation", report.toMetadata());
     execution.targetDone();
     log.info("정합성 검증: {}", report.summary());
-    if (report.rowCountWarning() && report.priceCount > 0) {
+    if (report.noPrices()) {
+      notifier.notifyText(report.summary() + "\n당일 일봉이 한 건도 없습니다 — PRICE 단계 결손 또는 휴장일 강제 실행 여부를 확인하세요", true);
+    } else if (report.rowCountWarning()) {
       notifier.notifyText(report.summary() + "\n결측 표본: " + report.missing().subList(0, Math.min(5, report.missing().size())), true);
     } else if (report.problems() > 0) {
       notifier.notifyText(report.summary(), false);
@@ -117,9 +127,11 @@ public class CollectValidationService implements CollectJob {
         : BigDecimal.valueOf(Math.abs(active - priced)).divide(BigDecimal.valueOf(active), 4, RoundingMode.HALF_UP);
 
     LocalDate previous = previousTradeDate(tradeDate);
+    // 행 수 비교와 같은 모집단(활성·비정지·수집 대상 증권그룹)이어야 한다 — 그룹 필터가 없으면 ETF 등 수집 대상 밖 종목이 결측으로 섞인다
     List<String> missing = previous == null ? List.of() : jdbcTemplate.query(
         "SELECT p.ticker FROM tb_stock_daily_price p JOIN tb_stock_master m ON m.ticker = p.ticker "
             + "WHERE p.trade_date = ? AND m.is_active = TRUE AND m.is_suspended = FALSE "
+            + "AND m.security_group IN (" + groupList + ") "
             + "AND NOT EXISTS (SELECT 1 FROM tb_stock_daily_price q WHERE q.ticker = p.ticker AND q.trade_date = ?) "
             + "ORDER BY p.ticker LIMIT " + LIST_LIMIT,
         (rs, i) -> rs.getString(1), previous, tradeDate);

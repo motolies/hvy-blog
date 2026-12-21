@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -58,5 +59,44 @@ class CollectRunServiceTest {
         .extracting("runningRunId").isEqualTo(63L);
     verify(repository, never()).saveAndFlush(any());
     assertThat(service.findRunningId(CollectJobType.DERIVED_REFRESH)).contains(63L);
+  }
+
+  @Test
+  @DisplayName("close: RUNNING 이면 상태·메타를 한 번에 바꾸고, 이미 종료(관리자 취소)면 상태는 두고 메타만 바꾼다")
+  void closeWritesStatusAndMetadataTogether() {
+    StockCollectRunRepository repository = mock(StockCollectRunRepository.class);
+    StockCollectRun running = StockCollectRun.builder().runId(7L).jobType(CollectJobType.DAILY).triggerType(TriggerType.SCHEDULER).build();
+    StockCollectRun canceled = StockCollectRun.builder().runId(8L).jobType(CollectJobType.DAILY).triggerType(TriggerType.API)
+        .status(CollectStatus.CANCELED).errorMessage("관리자 취소 요청").build();
+    when(repository.findById(7L)).thenReturn(Optional.of(running));
+    when(repository.findById(8L)).thenReturn(Optional.of(canceled));
+    CollectRunService service = new CollectRunService(repository);
+
+    service.close(7L, CollectStatus.SUCCESS, null, Map.of("steps", List.of()));
+    service.close(8L, CollectStatus.CANCELED, "관리자 취소 요청", Map.of("processed", 3));
+
+    assertThat(running.getStatus()).isEqualTo(CollectStatus.SUCCESS);
+    assertThat(running.getFinishedAt()).isNotNull();
+    assertThat(running.getMetadataJson()).containsKey("steps");
+    assertThat(canceled.getStatus()).isEqualTo(CollectStatus.CANCELED);
+    assertThat(canceled.getFinishedAt()).isNull();
+    assertThat(canceled.getMetadataJson()).containsEntry("processed", 3);
+  }
+
+  @Test
+  @DisplayName("기동 정리는 RUNNING run 을 FAILED 로 닫고(소요시간 포함) 닫은 run 목록을 돌려준다 — 알림에 잡 유형·기준일을 싣기 위해")
+  void reconcileReturnsClosedRuns() {
+    StockCollectRunRepository repository = mock(StockCollectRunRepository.class);
+    StockCollectRun daily = StockCollectRun.builder().runId(7L).jobType(CollectJobType.DAILY).triggerType(TriggerType.SCHEDULER)
+        .targetDate(LocalDate.of(2026, 12, 18)).build();
+    when(repository.findAllByStatusAndStartedAtBeforeOrderByRunId(eq(CollectStatus.RUNNING), any())).thenReturn(List.of(daily));
+    CollectRunService service = new CollectRunService(repository);
+
+    List<StockCollectRun> closed = service.reconcileStaleRuns(java.time.Duration.ZERO);
+
+    assertThat(closed).containsExactly(daily);
+    assertThat(daily.getStatus()).isEqualTo(CollectStatus.FAILED);
+    assertThat(daily.getDurationMs()).isNotNull();
+    assertThat(daily.getErrorMessage()).contains("재기동");
   }
 }

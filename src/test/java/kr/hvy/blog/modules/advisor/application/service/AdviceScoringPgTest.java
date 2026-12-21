@@ -1,9 +1,15 @@
 package kr.hvy.blog.modules.advisor.application.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.within;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.when;
 
 import java.time.LocalDate;
@@ -44,6 +50,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.mock.env.MockEnvironment;
 import org.testcontainers.junit.jupiter.Container;
@@ -74,6 +81,10 @@ class AdviceScoringPgTest {
   private kr.hvy.blog.modules.advisor.repository.jdbc.MorningCheckWriter morningChecks;
   private PickNoteRepository pickNotes;
   private IntradayCheckWriter intradayChecks;
+  private NamedParameterJdbcTemplate named;
+  private DataSourceTransactionManager transactionManager;
+  private SignalIcService icService;
+  private StockCollectRunRepository collectRuns;
   private long runId;
 
   @BeforeAll
@@ -85,18 +96,19 @@ class AdviceScoringPgTest {
   void setUp() {
     DriverManagerDataSource ds = new DriverManagerDataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
     jdbc = new JdbcTemplate(ds);
-    NamedParameterJdbcTemplate named = new NamedParameterJdbcTemplate(ds);
+    named = new NamedParameterJdbcTemplate(ds);
     properties = new AdvisorProperties(new MockEnvironment());
     properties.getLesson().setMinPicks(1);
     properties.setMarkets(List.of("KOSPI", "KOSDAQ")); // 합성 시드가 양시장이라 IC 증분(HAVING ≥30)이 조용히 0행이 되지 않게
     adviceWriter = new AdviceWriter(jdbc);
     scoreWriter = new ScoreWriter(new BatchUpsertSupport(jdbc), jdbc);
     morningChecks = new kr.hvy.blog.modules.advisor.repository.jdbc.MorningCheckWriter(jdbc);
-    scoring = new AdviceScoringService(named, scoreWriter, properties, morningChecks);
+    transactionManager = new DataSourceTransactionManager(ds);
+    scoring = new AdviceScoringService(named, scoreWriter, properties, morningChecks, transactionManager);
     kpi = new AdvisorKpiService(named, properties);
-    StockCollectRunRepository collectRuns = mock(StockCollectRunRepository.class);
+    collectRuns = mock(StockCollectRunRepository.class);
     when(collectRuns.findAllByJobTypeOrderByStartedAtDesc(any(), any())).thenReturn(List.of());
-    SignalIcService icService = new SignalIcService(named, new SignalIcWriter(new BatchUpsertSupport(jdbc), jdbc), new WeightSetRepository(jdbc), properties);
+    icService = new SignalIcService(named, new SignalIcWriter(new BatchUpsertSupport(jdbc), jdbc), new WeightSetRepository(jdbc), properties);
     pickNotes = new PickNoteRepository(jdbc);
     intradayChecks = new IntradayCheckWriter(jdbc);
     scoreJob = new ScoreJob(scoring, adviceWriter, scoreWriter, icService, kpi, collectRuns, jdbc, properties, pickNotes);
@@ -465,6 +477,105 @@ class AdviceScoringPgTest {
   }
 
   @Test
+  @DisplayName("채점 격리: 한 판단의 채점 예외는 SCORE:<id> 부분 실패(PARTIAL)로 남고 다음 판단·스코어보드는 계속된다. 취소 요청은 삼키지 않고 전파한다")
+  void scoreFailureIsIsolatedPerAdvice() {
+    // 기준일 순으로 돌므로 실패할 판단(D10)이 먼저다. D10·D11 은 h=5·h=1 만 청산일이 있다(h=20 없음)
+    long bad = insertAdvice(D.get(10), AdviceVariant.LIVE, List.of(1, 5), Map.of(5, PickDirection.LONG));
+    long good = insertAdvice(D.get(11), AdviceVariant.LIVE, List.of(1, 5, 10, 30), Map.of(5, PickDirection.LONG));
+    AdviceScoringService flaky = spy(scoring);
+    doThrow(new IllegalStateException("score boom")).when(flaky)
+        .score(argThat((AdviceHeader a) -> a != null && a.adviceId() == bad), anyInt(), any());
+    ScoreJob job = new ScoreJob(flaky, adviceWriter, scoreWriter, icService, kpi, collectRuns, jdbc, properties, pickNotes);
+
+    AdvisorExecution execution = execution(D.getLast());
+    AdviseJob.Scoreboard board = job.scoreDue(execution);
+
+    assertThat(scoreWriter.candidateScores(good)).as("앞 판단이 실패해도 다음 판단은 채점된다").extracting(CandidateScoreRow::horizonDays).containsOnly(5, 1);
+    assertThat(scoreWriter.candidateScores(bad)).isEmpty();
+    assertThat(job.unscored(5)).extracting(AdviceHeader::adviceId).as("실패한 판단은 다음 run 이 다시 집는다").containsExactly(bad);
+    assertThat(execution.failures()).extracting(AdvisorExecution.Failure::target).containsExactly("SCORE:" + bad, "SCORE:" + bad);
+    assertThat(execution.decideStatus()).isEqualTo(kr.hvy.blog.modules.advisor.domain.code.AdvisorStatus.PARTIAL);
+    @SuppressWarnings("unchecked")
+    Map<String, Object> meta = (Map<String, Object>) execution.metadata("scoring");
+    assertThat(meta).containsEntry("provisional", 2).containsEntry("failed", 2);
+    assertThat(board.slackLines()).as("스코어보드까지 간다").isNotEmpty();
+
+    AdvisorExecution canceled = execution(D.getLast());
+    canceled.bind(() -> {
+    }, () -> true);
+    assertThatThrownBy(() -> job.scoreDue(canceled)).as("격리 catch 가 취소를 삼키지 않는다").isInstanceOf(AdvisorCanceledException.class);
+    assertThat(canceled.failures()).isEmpty();
+  }
+
+  @Test
+  @DisplayName("후보·콜 채점은 한 트랜잭션: 콜 저장·계산이 실패하면 후보 채점도 남지 않아 다음 run 이 같은 판단을 다시 채점한다(콜 채점 유실 없음)")
+  void candidateAndCallScoresCommitAtomically() {
+    long adviceId = insertAdvice(D.get(10), AdviceVariant.LIVE, List.of(1, 5, 10, 30), Map.of(5, PickDirection.LONG));
+    AdviceHeader advice = adviceWriter.findById(adviceId).orElseThrow();
+
+    // 저장 단계: 후보 upsert 뒤 콜 upsert 가 실패 → 같은 트랜잭션이라 후보 행도 롤백
+    ScoreWriter failingWriter = spy(scoreWriter);
+    doThrow(new IllegalStateException("call upsert boom")).when(failingWriter).upsertCallScores(anyList());
+    AdviceScoringService failingSave = new AdviceScoringService(named, failingWriter, properties, morningChecks, transactionManager);
+    assertThatThrownBy(() -> failingSave.score(advice, 5, ScoreStage.PROVISIONAL)).hasMessageContaining("call upsert boom");
+    assertThat(scoreWriter.candidateScores(adviceId)).as("후보 채점 행도 커밋되지 않는다").isEmpty();
+    assertThat(scoreWriter.callScores(adviceId)).isEmpty();
+    assertThat(scoreJob.unscored(5)).extracting(AdviceHeader::adviceId).as("NOT EXISTS 기준으로 다시 채점 대상").contains(adviceId);
+
+    // 계산 단계: 콜 계산(섹터) 이 실패해도 저장 전이라 아무것도 남지 않는다
+    AdviceScoringService failingCalc = spy(scoring);
+    doThrow(new IllegalStateException("sector boom")).when(failingCalc).sectorScores(any(), anyInt(), any());
+    assertThatThrownBy(() -> failingCalc.score(advice, 5, ScoreStage.PROVISIONAL)).hasMessageContaining("sector boom");
+    assertThat(scoreWriter.candidateScores(adviceId)).isEmpty();
+
+    // 원인이 사라지면 다음 시도가 후보·콜을 함께 저장한다
+    assertThat(scoring.score(advice, 5, ScoreStage.PROVISIONAL)).isPresent();
+    assertThat(scoreWriter.candidateScores(adviceId)).hasSize(4);
+    assertThat(scoreWriter.callScores(adviceId)).extracting(CallScoreRow::subjectType).contains(CallSubject.INDEX, CallSubject.SECTOR);
+  }
+
+  @Test
+  @DisplayName("T+5 채점이 결측(MISSING)인 픽 노트는 OPEN 유지 + finalized_at 만 찍혀 확정 대기·보충에서 빠지고, 결정 호라이즌 채점 전 판단의 노트는 그대로 둔다")
+  void missingPickNotesAreClosedWithoutExcess() {
+    // T20 은 진입일(D11) 행이 없어 h=5 채점이 MISSING 이 된다
+    jdbc.update("DELETE FROM tb_stock_daily_price WHERE ticker = 'T20' AND trade_date = ?", D.get(11));
+    AdvisorSyntheticData.refresh(jdbc);
+    long a1 = insertAdvice(D.get(10), AdviceVariant.LIVE, List.of(5, 20), Map.of(5, PickDirection.LONG, 20, PickDirection.LONG));
+    // D26 은 D+5 가 캘린더 밖이라 h=1 만 채점된다 — 결정 호라이즌 행이 없으니 "아직 채점 전" 이다
+    long pending = insertAdvice(D.get(26), AdviceVariant.LIVE, List.of(3, 7), Map.of(3, PickDirection.LONG));
+    long check1 = insertIntradayCheck(a1);
+    pickNotes.insertAll(List.of(
+        note(a1, check1, AdvisorSyntheticData.ticker(5), 0.01, kr.hvy.blog.modules.advisor.domain.code.PickNoteClass.ON_TRACK),
+        note(a1, check1, AdvisorSyntheticData.ticker(20), 0.01, kr.hvy.blog.modules.advisor.domain.code.PickNoteClass.ON_TRACK)));
+    long check2 = insertIntradayCheck(pending);
+    pickNotes.insertAll(List.of(note(pending, check2, AdvisorSyntheticData.ticker(3), 0.01, kr.hvy.blog.modules.advisor.domain.code.PickNoteClass.ON_TRACK)
+        .toBuilder().baseDate(D.get(26)).build()));
+
+    AdvisorExecution execution = execution(D.getLast());
+    scoreJob.scoreDue(execution);
+
+    CandidateScoreRow t20Score = scoreWriter.candidateScores(a1).stream()
+        .filter(r -> r.horizonDays() == 5 && r.ticker().equals(AdvisorSyntheticData.ticker(20))).findFirst().orElseThrow();
+    assertThat(t20Score.status()).isEqualTo(ScoreStatus.MISSING);
+    Map<String, kr.hvy.blog.modules.advisor.domain.model.PickNoteRow> byTicker = new java.util.HashMap<>();
+    pickNotes.findByAdvice(a1).forEach(n -> byTicker.put(n.ticker(), n));
+    assertThat(byTicker.get(AdvisorSyntheticData.ticker(5)).status()).isEqualTo(kr.hvy.blog.modules.advisor.domain.code.PickNoteStatus.CONFIRMED);
+    kr.hvy.blog.modules.advisor.domain.model.PickNoteRow missing = byTicker.get(AdvisorSyntheticData.ticker(20));
+    assertThat(missing.status()).as("새 상태값 없이 OPEN 유지").isEqualTo(kr.hvy.blog.modules.advisor.domain.code.PickNoteStatus.OPEN);
+    assertThat(missing.finalExcess()).isNull();
+    assertThat(missing.finalizedAt()).as("확정 시도 완료 표시").isNotNull();
+    @SuppressWarnings("unchecked")
+    Map<String, Object> meta = (Map<String, Object>) execution.metadata("scoring");
+    assertThat(meta).containsEntry("notesFinalized", 2);
+    assertThat(execution.failures()).isEmpty();
+
+    assertThat(scoreWriter.candidateScores(pending)).extracting(CandidateScoreRow::horizonDays).containsOnly(1);
+    assertThat(pickNotes.findByAdvice(pending).getFirst().finalizedAt()).as("결정 호라이즌 채점 전 노트는 건드리지 않는다").isNull();
+    assertThat(pickNotes.findAdviceIdsWithOpenNotes()).as("보충 대상은 채점 전 판단만").containsExactly(pending);
+    assertThat(pickNotes.countStaleOpen(D.getLast().plusDays(1))).as("결측 픽 노트는 OPEN 경보에서 빠진다").isEqualTo(1);
+  }
+
+  @Test
   @DisplayName("대응 차이 통계: 평균·se(표본 sd/√n)·t, n<2 면 se·t 없음, 빈 목록은 전부 null")
   void pairedDiffMath() {
     AdvisorKpiService.PairedDiff p = AdvisorKpiService.paired(List.of(0.01, 0.03, 0.02));
@@ -754,6 +865,13 @@ class AdviceScoringPgTest {
   private AdvisorExecution execution(LocalDate baseDate) {
     AdvisorRun run = AdvisorRun.builder().runId(runId).jobType(AdvisorJobType.SCORE).triggerType(AdvisorTriggerType.API).baseDate(baseDate).build();
     return new AdvisorExecution(run, baseDate, properties);
+  }
+
+  /** 판단 1건에 12:00 점검 행을 하나 만든다 (노트 FK 용) */
+  private long insertIntradayCheck(long adviceId) {
+    return intradayChecks.insert(kr.hvy.blog.modules.advisor.domain.model.IntradayCheckRow.builder().adviceId(adviceId).runId(runId)
+        .checkedAt(java.time.Instant.parse("2026-08-18T03:00:00Z")).indexJson(Map.of()).pickJson(List.of()).agreementRatio(0.5)
+        .verdict(kr.hvy.blog.modules.advisor.domain.code.IntradayVerdict.MIXED).comment("c").build());
   }
 
   private kr.hvy.blog.modules.advisor.domain.model.PickNoteRow note(long adviceId, long checkId, String ticker, double excess,

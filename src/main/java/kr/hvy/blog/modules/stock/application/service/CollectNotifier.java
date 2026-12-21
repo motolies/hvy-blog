@@ -1,5 +1,6 @@
 package kr.hvy.blog.modules.stock.application.service;
 
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Optional;
 import java.util.stream.Collectors;
@@ -7,6 +8,7 @@ import kr.hvy.blog.modules.common.notify.domain.code.SlackChannel;
 import kr.hvy.blog.modules.stock.domain.code.CollectJobType;
 import kr.hvy.blog.modules.stock.domain.code.CollectStatus;
 import kr.hvy.blog.modules.stock.domain.entity.StockCollectRun;
+import kr.hvy.blog.modules.stock.domain.model.MarketClock;
 import kr.hvy.common.infrastructure.notification.slack.Notify;
 import kr.hvy.common.infrastructure.notification.slack.NotifyRequest;
 import lombok.RequiredArgsConstructor;
@@ -23,6 +25,7 @@ import org.springframework.stereotype.Component;
  *   <li>파이프라인 단계 결손(단계 예외 또는 단계 안 실패율 ≥ 5%): 종목 비율과 무관하게 #hvy-error + 멘션 (2026-09-13)</li>
  *   <li>run 카운터 flush 실패: 종목 비율과 무관한 인프라 신호라 비율 미만이어도 최소 #hvy-notify</li>
  *   <li>스케줄 트리거 거부(run 없음): #hvy-error + 멘션 (2026-09-13)</li>
+ *   <li>재기동이 끊은 RUNNING run 정리: #hvy-error + 멘션 한 통 (2026-12)</li>
  * </ul>
  * 메시지에는 종목을 나열하지 않고 결손 단계·대표 오류 3건·EGW00201 횟수만 넣는다.
  */
@@ -78,9 +81,9 @@ public class CollectNotifier {
   }
 
   /**
-   * 잡 자체가 예외로 죽었을 때.
+   * 잡 자체가 예외(또는 Error)로 죽었을 때.
    */
-  public void afterFailure(StockCollectRun run, CollectExecution execution, Exception cause) {
+  public void afterFailure(StockCollectRun run, CollectExecution execution, Throwable cause) {
     String text = String.format("[주식 수집 실패] run=%d %s(%s)%n원인: %s%n처리 %d건, 행 %d, EGW00201 %d회%s",
         run.getRunId(), run.getJobType(), run.getJobType().getDesc(),
         cause.toString(), execution.processedCount(), execution.totalRows(), execution.rateLimitHits(),
@@ -94,9 +97,39 @@ public class CollectNotifier {
    * 아무도 모른다(2026-09-13 스케줄러 활성화 전 점검). 빈도 상한이 cron 횟수라 소음이 될 수 없어 항상 #hvy-error + 멘션.
    */
   public void afterTriggerRejected(CollectJobType jobType, Exception cause) {
-    String text = String.format("[주식 수집 미실행] SCHEDULER %s(%s)%n원인: %s%nrun 이 생성되지 않았습니다 — 원인 해소 후 POST /api/stock/admin/collect/%s 로 보충",
-        jobType, jobType.getDesc(), cause, jobType.getCode());
+    String text = String.format("[주식 수집 미실행] SCHEDULER %s(%s)%n원인: %s%nrun 이 생성되지 않았습니다 — 원인 해소 후 %s",
+        jobType, jobType.getDesc(), cause, rerunHint(jobType, MarketClock.today()));
     send(SlackChannel.ERROR, text, true);
+  }
+
+  /**
+   * 기동 시 RUNNING 으로 남아 있던 run 을 FAILED 로 정리했을 때 한 통으로 알린다(#hvy-error + 멘션). 재기동이 잡을 끊었다는 사실이
+   * 로그 한 줄로만 남으면 그날 데이터 결손을 다음 점검까지 모른다(2026-12). 정리한 run 마다 잡 유형·기준일·재실행 방법을 붙인다.
+   */
+  public void afterStartupReconcile(List<StockCollectRun> runs) {
+    if (runs.isEmpty()) {
+      return;
+    }
+    StringBuilder sb = new StringBuilder(String.format("[주식 수집 중단] 재기동으로 RUNNING run %d건을 FAILED 로 정리했습니다", runs.size()));
+    for (StockCollectRun run : runs) {
+      sb.append(String.format("%n- run=%d %s(%s) 기준일 %s — %s", run.getRunId(), run.getJobType(), run.getJobType().getDesc(),
+          run.getTargetDate(), rerunHint(run.getJobType(), run.getTargetDate())));
+    }
+    send(SlackChannel.ERROR, sb.toString(), true);
+  }
+
+  /**
+   * 재실행 안내 토막. DAILY 는 기준일이 지났으면(자정 넘김) 본문 endDate 로 기준일을 지정해야 하고, 그때 VALUATION(현재가 스냅샷)은
+   * 기준일 당일 장 마감 후에만 적재되므로 건너뛴다는 점을 함께 적는다. 백필류는 체크포인트에서 이어받는다.
+   */
+  static String rerunHint(CollectJobType jobType, LocalDate baseDate) {
+    String post = "POST /api/stock/admin/collect/" + jobType.getCode();
+    if (jobType != CollectJobType.DAILY) {
+      return post + " 로 보충(백필류는 체크포인트에서 이어받음)";
+    }
+    LocalDate date = baseDate == null ? MarketClock.today() : baseDate;
+    return post + " 로 보충 — 자정이 지났으면 본문 {\"endDate\":\"" + date + "\"} 로 기준일 지정"
+        + "(VALUATION 현재가 스냅샷은 기준일 당일 장 마감 후에만 적재되어 이 경우 건너뜀)";
   }
 
   private String summary(StockCollectRun run, CollectExecution execution, CollectStatus status, int failures, int total,

@@ -31,6 +31,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * 장기(H60·H180) 규칙 추천 파이프라인(M8). {@link H60AdviseJob}(격주 금요일)·{@link H180AdviseJob}(매월 첫 거래일)이 종류만 바꿔 부른다 — 수시 판단이
@@ -59,13 +61,15 @@ public class LongTermAdviseJob {
   private final AdviceWriter adviceWriter;
   private final PromptInputWriter promptInputs;
   private final AdvisorNotifier notifier;
+  /** SAVE 단계(헤더·후보·픽·입력 스냅샷)를 한 트랜잭션으로 묶는다 */
+  private final TransactionTemplate transactionTemplate;
 
   /**
    * 유일한 생성자(AdviseJob 과 같은 이유). 서술 모델은 판단 모델(judge) — 장기 thesis 는 일일 판단과 같은 품질 기준으로 읽힌다.
    */
   public LongTermAdviseJob(AdvisorProperties properties, AdvisorGateService gate, MarketFeatureService marketFeatures, LongTermScreeningService screening,
       PromptResources prompts, @Qualifier(MarketJudgeClient.JUDGE_BEAN) MarketJudgeClient judge, AdviceWriter adviceWriter, PromptInputWriter promptInputs,
-      AdvisorNotifier notifier) {
+      AdvisorNotifier notifier, PlatformTransactionManager transactionManager) {
     this.properties = properties;
     this.gate = gate;
     this.marketFeatures = marketFeatures;
@@ -75,6 +79,7 @@ public class LongTermAdviseJob {
     this.adviceWriter = adviceWriter;
     this.promptInputs = promptInputs;
     this.notifier = notifier;
+    this.transactionTemplate = new TransactionTemplate(transactionManager);
   }
 
   /**
@@ -162,7 +167,8 @@ public class LongTermAdviseJob {
         .activeLessonIds(List.of()).dataQuality(decision.quality()).guard(guardJson).regime(context)
         .build();
     final long[] adviceId = new long[1];
-    steps.runOrThrow("SAVE", () -> {
+    // 한 트랜잭션(DB 쓰기만): 중간 실패 시 헤더만 남아 재실행이 "이미 추천이 있습니다" 로 막히지 않게 — writer 는 전부 REQUIRED 라 합류한다
+    steps.runOrThrow("SAVE", () -> transactionTemplate.executeWithoutResult(tx -> {
       adviceId[0] = adviceWriter.insertHeader(header);
       adviceWriter.insertCandidates(adviceId[0], ranking.candidates());
       adviceWriter.insertPicks(adviceId[0], guarded.picks());
@@ -170,7 +176,7 @@ public class LongTermAdviseJob {
         promptInputs.upsert(new PromptInputRow(execution.runId(), AdviceVariant.LIVE, PromptResources.LONGTERM_VERSION, prompts.longTermSha256(), payload,
             AdvisorJson.write(jr.options()), jr.rawText()));
       }
-    });
+    }));
     execution.putMetadata("adviceId", adviceId[0]);
     execution.putMetadata("picks", guarded.picks().size());
 
@@ -186,7 +192,8 @@ public class LongTermAdviseJob {
       if (notifier.publish(message)) {
         adviceWriter.markPublished(adviceId[0], Instant.now());
       } else {
-        execution.warn("장기 추천 Slack 발행 실패 — 추천은 저장됨 (advice=" + adviceId[0] + ")");
+        // 발행 실패는 PARTIAL 로 닫아 #hvy-notify 로 올린다
+        execution.markPartial("장기 추천 Slack 발행 실패 — 추천은 저장됨 (advice=" + adviceId[0] + ")");
       }
     });
   }

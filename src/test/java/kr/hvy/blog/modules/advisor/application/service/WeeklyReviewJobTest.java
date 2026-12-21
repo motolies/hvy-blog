@@ -67,6 +67,8 @@ class WeeklyReviewJobTest {
   /** n번째(1부터) 재현성 재실행에 답한 공급자·모델 — 기본은 표시 없음(null → 모델은 힌트 "judge"). 폴백으로 재실행마다 판단 주체가 갈리는 상황을 흉내 낸다 */
   private IntFunction<LlmProvider> judgeProvider = n -> null;
   private IntFunction<String> judgeModel = n -> null;
+  /** 교훈 제안(assist) 응답 원문 */
+  private String assistReply = "{\"proposals\":[],\"nullResults\":[],\"retireCandidates\":[]}";
   private WeeklyReviewJob job;
 
   @BeforeEach
@@ -85,7 +87,7 @@ class WeeklyReviewJobTest {
       }
       return new ChatResponse(List.of(new Generation(new AssistantMessage(reply))), metadata.build());
     };
-    ChatModel assistStub = prompt -> new ChatResponse(List.of(new Generation(new AssistantMessage("{\"proposals\":[],\"nullResults\":[],\"retireCandidates\":[]}"))));
+    ChatModel assistStub = prompt -> new ChatResponse(List.of(new Generation(new AssistantMessage(assistReply))));
     job = new WeeklyReviewJob(properties, scoreJob, icService, weightSets, lessonService, kpi, adviceWriter, promptInputs, new PromptResources(),
         new MarketJudgeClient(ChatClient.create(judgeStub), "judge"), new MarketJudgeClient(ChatClient.create(assistStub), "assist"), notifier, jdbc,
         notes, calendar);
@@ -141,7 +143,7 @@ class WeeklyReviewJobTest {
     verify(notifier).publish(any());
     assertThat(execution.metadata("promptInputsDeleted")).isEqualTo(3);
     assertThat(execution.steps()).extracting(AdvisorExecution.StepResult::name)
-        .containsExactly("SCORE", "IC", "WEIGHTS", "WEIGHTS@20", "LESSONS", "REPRO", "KPI", "MEMORY", "REPORT", "CLEANUP");
+        .containsExactly("SCORE", "IC", "WEIGHTS", "WEIGHTS@20", "LESSONS", "REPRO", "KPI", "MEMORY", "CALIBRATION", "REPORT", "CLEANUP");
     assertThat(execution.steps().get(4).status()).isEqualTo("SKIPPED");
     // M5: h=20 은 활성 세트가 없고 제안도 게이트 미달(empty) — DAILY 세트는 한 번만 저장되고 보고에 [h=20] 줄이 남는다
     verify(icService).proposeWeightSet(org.mockito.ArgumentMatchers.eq(20), any(), any(), any());
@@ -323,6 +325,70 @@ class WeeklyReviewJobTest {
     verify(lessonService).apply(any(), any(), any(), any());
     assertThat(execution.llmCalls()).as("교훈 1회 + 재현성 3회").isEqualTo(4);
     verify(notifier).publish(any());
+  }
+
+  @Test
+  @DisplayName("주간 보고 발행 실패면 run 이 PARTIAL(→ #hvy-notify) — 그 전에는 warn 만 남고 SUCCESS 였다")
+  void reportPublishFailureMarksPartial() {
+    when(notifier.publish(any())).thenReturn(false);
+    AdvisorExecution execution = execution();
+    job.execute(execution);
+
+    assertThat(execution.decideStatus()).isEqualTo(AdvisorStatus.PARTIAL);
+    assertThat(execution.warnings()).contains("주간 보고 Slack 발행 실패");
+    assertThat(execution.failures()).isEmpty();
+  }
+
+  @Test
+  @DisplayName("보정 표 집계 예외는 CALIBRATION 단계로 격리된다 — 잡 전체 FAILED 가 아니라 보정 절 없이 보고를 발행하고 PARTIAL")
+  void calibrationFailureIsolated() {
+    when(kpi.calibration(any(), any())).thenThrow(new IllegalStateException("calibration boom"));
+    AdvisorExecution execution = execution();
+    job.execute(execution);
+
+    assertThat(execution.decideStatus()).isEqualTo(AdvisorStatus.PARTIAL);
+    assertThat(execution.failures()).extracting(AdvisorExecution.Failure::target).contains("STEP:CALIBRATION");
+    assertThat(execution.steps()).filteredOn(s -> s.name().equals("REPORT")).extracting(AdvisorExecution.StepResult::status).containsExactly("OK");
+    assertThat(reportText()).doesNotContain("신뢰도 보정");
+  }
+
+  @Test
+  @DisplayName("회귀: 동결 입력에서 후보 티커를 못 읽으면 빈 enum 스키마(공급자 400)로 부르지 않고 REPRO 를 사유와 함께 건너뛴다")
+  void reproSkipsWhenFrozenTickersUnreadable() {
+    when(promptInputs.find(77L, AdviceVariant.LIVE)).thenReturn(Optional.of(new PromptInputRow(77L, AdviceVariant.LIVE, "advice-v1", "sha",
+        "{\"asOf\":\"2026-09-11\",\"candidates\":{\"columns\":[\"tkr\"],\"items\":[]}}", "{}", null)));
+    AdvisorExecution execution = execution();
+    job.execute(execution);
+
+    assertThat(judgeCalls.get()).as("재현성 재실행 없음").isZero();
+    assertThat((String) execution.metadata("skip.REPRO")).contains("후보 티커를 읽지 못해");
+    assertThat(execution.warnings()).anyMatch(w -> w.contains("후보 티커를 읽지 못해"));
+    assertThat(execution.metadata("reproJaccard")).isNull();
+    assertThat(reportText()).contains("후보 티커를 읽지 못해");
+  }
+
+  @Test
+  @DisplayName("교훈 절: LLM nullResults 는 길이·제어문자·멘션을 정리해 싣는다 — 긴 문장이 Slack 섹션 3000자 상한을 넘기지 않게")
+  void lessonNullResultsSanitized() {
+    when(adviceWriter.countLivePicks(AdviceKind.DAILY)).thenReturn(500);
+    when(lessonService.review(any())).thenReturn(List.of());
+    when(lessonService.cells(any(), any())).thenReturn(List.of());
+    when(lessonService.reviewPayload(any(), any(), org.mockito.ArgumentMatchers.anyDouble())).thenReturn(Map.of("cells", List.of()));
+    when(lessonService.apply(any(), any(), any(), any())).thenReturn(new LessonService.Applied(List.of(), List.of(), List.of(), List.of()));
+    String longText = "<!channel> 유의하지 않은 셀\u0007 " + "가".repeat(5000);
+    assistReply = "{\"proposals\":[],\"nullResults\":[" + AdvisorJson.write(longText) + "," + AdvisorJson.write(longText) + "],\"retireCandidates\":[]}";
+
+    job.execute(execution());
+
+    ArgumentCaptor<kr.hvy.blog.modules.advisor.application.slack.WeeklyReviewMessage> message =
+        ArgumentCaptor.forClass(kr.hvy.blog.modules.advisor.application.slack.WeeklyReviewMessage.class);
+    verify(notifier).publish(message.capture());
+    String lessonSection = message.getValue().toBlocks().stream()
+        .filter(b -> b instanceof com.slack.api.model.block.SectionBlock)
+        .map(b -> ((com.slack.api.model.block.SectionBlock) b).getText().getText())
+        .filter(text -> text.startsWith("*교훈*")).findFirst().orElseThrow();
+    assertThat(lessonSection).contains("유의하지 않음: 유의하지 않은 셀").doesNotContain("<!channel>").doesNotContain("\u0007");
+    assertThat(lessonSection.length()).isLessThan(3000);
   }
 
   private static String picksJson(String tickers) {

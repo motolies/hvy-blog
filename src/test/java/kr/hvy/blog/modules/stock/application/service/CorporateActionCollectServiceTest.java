@@ -104,15 +104,74 @@ class CorporateActionCollectServiceTest {
   }
 
   @Test
-  @DisplayName("같은 페이지 반복(연속조회 미지원 신호)은 실패가 아니라 run 메타 ksdRepeatedPages 로 드러난다")
-  void repeatedPagesAreCounted() {
+  @DisplayName("같은 페이지 반복(잘림 표시 없음)도 이후 행 누락 가능성이라 구간당 1회 실패로 기록하고 ksdRepeatedPages 로 센다")
+  void repeatedPagesAreCountedAndRecorded() {
     stubTruncatedOver(1_000, true);
     CollectExecution execution = execution();
 
     service.collect(execution, LocalDate.of(2024, 1, 1), LocalDate.of(2024, 1, 31), null);
 
-    assertThat(execution.failureCount()).isZero();
-    assertThat(execution.metadataSnapshot()).containsEntry("ksdRepeatedPages", KsdInfoKind.values().length);
+    int kinds = KsdInfoKind.values().length;
+    assertThat(execution.failureCount()).isEqualTo(kinds);
+    assertThat(execution.metadataSnapshot()).containsEntry("ksdRepeatedPages", kinds).containsEntry("ksdSplits", 0);
+  }
+
+  /** 호출마다 응답을 계산하는 가짜 포트 */
+  private void stubPages(java.util.function.Function<Call, KsdInfoPage> answer) {
+    when(port.fetchKsdInfo(any(), any(), any(), isNull(), eq(CorporateActionCollectService.MAX_PAGES), any()))
+        .thenAnswer(invocation -> {
+          Call call = new Call(invocation.getArgument(0), invocation.getArgument(1), invocation.getArgument(2));
+          calls.add(call);
+          return answer.apply(call);
+        });
+  }
+
+  @Test
+  @DisplayName("반복 페이지로 잘린 구간(truncated=true·repeated=true)은 기간을 쪼개지 않고 받은 행만 저장한 뒤 반복을 사유로 실패 기록한다")
+  @SuppressWarnings("unchecked")
+  void repeatedTruncationIsNotSplit() {
+    List<java.util.Map<String, String>> firstPage = List.of(
+        java.util.Map.of("sht_cd", "005930", "record_date", "20240115", "per_sto_divi_amt", "361"));
+    stubPages(call -> new KsdInfoPage(call.kind() == KsdInfoKind.DIVIDEND ? firstPage : List.of(), true, true, 3));
+    when(actionWriter.upsert(anyList())).thenAnswer(inv -> ((List<?>) inv.getArgument(0)).size());
+    CollectExecution execution = execution();
+
+    service.collect(execution, LocalDate.of(2024, 1, 1), LocalDate.of(2024, 1, 31), null);
+
+    int kinds = KsdInfoKind.values().length;
+    assertThat(calls).as("종류당 92일 청크 1회만 호출 — 1일까지 분할하지 않는다").hasSize(kinds);
+    assertThat(execution.metadataSnapshot()).containsEntry("ksdSplits", 0).containsEntry("ksdRepeatedPages", kinds)
+        .containsEntry("ksdTruncatedDays", 0);
+    assertThat(execution.failures()).hasSize(kinds).allSatisfy(f -> {
+      assertThat(f.message()).contains("같은 페이지를 반복").contains("3페이지").doesNotContain("페이지 상한");
+      assertThat(f.target()).endsWith("2024-01-01~2024-01-31");
+    });
+    org.mockito.ArgumentCaptor<List<kr.hvy.blog.modules.stock.domain.model.CorporateActionRow>> captor =
+        org.mockito.ArgumentCaptor.forClass(List.class);
+    verify(actionWriter, org.mockito.Mockito.times(kinds)).upsert(captor.capture());
+    assertThat(captor.getAllValues()).flatExtracting(rows -> rows).extracting("ticker").containsExactly("005930");
+    assertThat(execution.metadataSnapshot().get("upsertedByKind")).asString().contains("DIVIDEND=1");
+  }
+
+  @Test
+  @DisplayName("페이지 상한 분할 뒤 하위 구간 하나만 반복이면 그 구간에서 한 번만 세고 더 쪼개지 않는다(분할 탐침은 반복으로 세지 않음)")
+  void repeatedCountIsNotDuplicatedAcrossSplits() {
+    // 10일 초과는 상한 잘림(반복 아님) → 31일 → 16|15 → 8|8, 8|7 로 분할, 리프 중 1월 1일 시작 구간만 반복
+    stubPages(call -> {
+      boolean overLimit = call.days() > 10;
+      boolean repeated = !overLimit && call.from().equals(LocalDate.of(2024, 1, 1));
+      return new KsdInfoPage(List.of(), overLimit || repeated, repeated, overLimit ? CorporateActionCollectService.MAX_PAGES : 2);
+    });
+    when(actionWriter.upsert(anyList())).thenReturn(0);
+    CollectExecution execution = execution();
+
+    service.collect(execution, LocalDate.of(2024, 1, 1), LocalDate.of(2024, 1, 31), null);
+
+    int kinds = KsdInfoKind.values().length;
+    assertThat(calls.stream().filter(c -> c.kind() == KsdInfoKind.DIVIDEND)).hasSize(7);   // 탐침 3 + 리프 4, 반복 리프는 재분할 없음
+    assertThat(execution.metadataSnapshot()).containsEntry("ksdRepeatedPages", kinds).containsEntry("ksdSplits", 3 * kinds);
+    assertThat(execution.failureCount()).isEqualTo(kinds);
+    assertThat(execution.processedCount()).isEqualTo(3 * kinds);
   }
 
   @Test
@@ -138,5 +197,71 @@ class CorporateActionCollectServiceTest {
 
     assertThat(service.tickersMissingFromMaster()).containsExactly("003410", "003415");
     verify(port, never()).fetchKsdInfo(any(), any(), any(), any(), org.mockito.ArgumentMatchers.anyInt(), any());
+  }
+
+  /** 종류별 응답을 지정하는 가짜 포트(잘림 없음). 지정 없는 종류는 빈 페이지 */
+  private void stubPages(java.util.Map<KsdInfoKind, KsdInfoPage> pages) {
+    when(port.fetchKsdInfo(any(), any(), any(), isNull(), eq(CorporateActionCollectService.MAX_PAGES), any()))
+        .thenAnswer(invocation -> pages.getOrDefault(invocation.<KsdInfoKind>getArgument(0), new KsdInfoPage(List.of(), false, false, 1)));
+  }
+
+  @Test
+  @DisplayName("한 행의 비숫자 값은 그 행만 실패로 기록하고 같은 페이지의 다른 행·다른 종류는 계속 저장한다 — 2026-12 이전엔 7종 루프 전체가 중단")
+  @SuppressWarnings("unchecked")
+  void nonNumericRowIsIsolated() {
+    stubPages(java.util.Map.of(KsdInfoKind.DIVIDEND, new KsdInfoPage(List.of(
+        java.util.Map.of("sht_cd", "005930", "record_date", "20241231", "per_sto_divi_amt", "abc"),
+        java.util.Map.of("sht_cd", "000660", "record_date", "20241231", "per_sto_divi_amt", "1,200")), false, false, 1)));
+    when(actionWriter.upsert(anyList())).thenAnswer(inv -> ((List<?>) inv.getArgument(0)).size());
+    CollectExecution execution = execution();
+
+    service.collect(execution, LocalDate.of(2024, 12, 1), LocalDate.of(2024, 12, 31), null);
+
+    assertThat(execution.failures()).singleElement().satisfies(f -> {
+      assertThat(f.target()).isEqualTo("DIVIDEND:2024-12-01:005930");
+      assertThat(f.message()).contains("매핑 실패").contains("NumberFormatException");
+    });
+    org.mockito.ArgumentCaptor<List<kr.hvy.blog.modules.stock.domain.model.CorporateActionRow>> captor =
+        org.mockito.ArgumentCaptor.forClass(List.class);
+    verify(actionWriter, org.mockito.Mockito.times(KsdInfoKind.values().length)).upsert(captor.capture());
+    assertThat(captor.getAllValues()).flatExtracting(rows -> rows).extracting("ticker").containsExactly("000660");
+  }
+
+  @Test
+  @DisplayName("묶음 upsert 가 실패하면 행 단위로 다시 넣어 문제 행만 실패로 기록한다")
+  void batchUpsertFailureFallsBackToRows() {
+    stubPages(java.util.Map.of(KsdInfoKind.DIVIDEND, new KsdInfoPage(List.of(
+        java.util.Map.of("sht_cd", "005930", "record_date", "20241231", "per_sto_divi_amt", "361"),
+        java.util.Map.of("sht_cd", "000660", "record_date", "20241231", "per_sto_divi_amt", "99999999999999999999999")), false, false, 1)));
+    when(actionWriter.upsert(anyList())).thenAnswer(inv -> {
+      List<kr.hvy.blog.modules.stock.domain.model.CorporateActionRow> rows = inv.getArgument(0);
+      if (rows.stream().anyMatch(r -> "000660".equals(r.ticker()))) {
+        throw new org.springframework.dao.DataIntegrityViolationException("numeric field overflow");
+      }
+      return rows.size();
+    });
+    CollectExecution execution = execution();
+
+    service.collect(execution, LocalDate.of(2024, 12, 1), LocalDate.of(2024, 12, 31), null);
+
+    assertThat(execution.failures()).singleElement().satisfies(f -> {
+      assertThat(f.target()).isEqualTo("DIVIDEND:2024-12-01:000660");
+      assertThat(f.message()).contains("저장 실패").contains("numeric field overflow");
+    });
+    assertThat(execution.metadataSnapshot().get("upsertedByKind")).asString().contains("DIVIDEND=1");
+  }
+
+  @Test
+  @DisplayName("한 종류에서 예상 못 한 예외가 나도 그 종류만 실패로 남기고 나머지 종류는 수집한다")
+  void unexpectedErrorInOneKindDoesNotStopOthers() {
+    stubPages(java.util.Map.of(KsdInfoKind.DIVIDEND, new KsdInfoPage(null, false, false, 1)));   // 행 목록 null → NPE
+    when(actionWriter.upsert(anyList())).thenReturn(0);
+    CollectExecution execution = execution();
+
+    service.collect(execution, LocalDate.of(2024, 12, 1), LocalDate.of(2024, 12, 31), null);
+
+    assertThat(execution.failures()).singleElement().satisfies(f -> assertThat(f.target()).startsWith("DIVIDEND:"));
+    verify(port, org.mockito.Mockito.times(KsdInfoKind.values().length))
+        .fetchKsdInfo(any(), any(), any(), isNull(), eq(CorporateActionCollectService.MAX_PAGES), any());
   }
 }

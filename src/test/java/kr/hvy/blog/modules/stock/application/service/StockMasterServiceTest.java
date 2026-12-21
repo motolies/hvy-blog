@@ -1,6 +1,7 @@
 package kr.hvy.blog.modules.stock.application.service;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.eq;
@@ -10,10 +11,13 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.time.LocalDate;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import kr.hvy.blog.modules.stock.client.masterfile.MasterFileDownloader;
+import kr.hvy.blog.modules.stock.client.masterfile.MasterFileLayout;
 import kr.hvy.blog.modules.stock.client.masterfile.MasterFileParser;
+import kr.hvy.blog.modules.stock.client.masterfile.MasterRecord;
 import kr.hvy.blog.modules.stock.client.masterfile.ThemeCodeRecord;
 import kr.hvy.blog.modules.stock.domain.code.MarketType;
 import kr.hvy.blog.modules.stock.domain.entity.StockMaster;
@@ -41,7 +45,7 @@ class StockMasterServiceTest {
   private final StockSectorMapWriter sectorMapWriter = mock(StockSectorMapWriter.class);
   private final MarketIndexMasterWriter indexMasterWriter = mock(MarketIndexMasterWriter.class);
   private final StockMasterService service = new StockMasterService(downloader, parser, repository, historyWriter,
-      sectorMapWriter, indexMasterWriter, mock(CollectCheckpointService.class), mock(PlatformTransactionManager.class));
+      sectorMapWriter, indexMasterWriter, mock(CollectCheckpointService.class), mock(PlatformTransactionManager.class), 0.05);
 
   @Test
   @DisplayName("테마 파일 다운로드·파싱이 실패하면 빈 결과(건너뜀)를 돌려주고 예외를 전파하지 않는다")
@@ -65,7 +69,7 @@ class StockMasterServiceTest {
         new ThemeCodeRecord("003", "이상", "KR7005930003"));   // 형식 밖
     when(sectorMapWriter.sync(anyList(), eq(TODAY), eq(SectorMapRow.SOURCE_THEME))).thenReturn(3);
 
-    StockMasterService.MasterRefreshResult result = service.apply(List.of(), List.of(), themes, TODAY);
+    StockMasterService.MasterRefreshResult result = service.apply(List.of(record("005930"), record("000660")), List.of(), themes, TODAY);
 
     ArgumentCaptor<List<SectorMapRow>> rows = ArgumentCaptor.forClass(List.class);
     verify(sectorMapWriter).sync(rows.capture(), eq(TODAY), eq(SectorMapRow.SOURCE_THEME));
@@ -85,7 +89,7 @@ class StockMasterServiceTest {
     when(repository.findAll()).thenReturn(List.of(master("005930")));
     when(historyWriter.currentHashes()).thenReturn(Map.of());
 
-    StockMasterService.MasterRefreshResult result = service.apply(List.of(), List.of(), null, TODAY);
+    StockMasterService.MasterRefreshResult result = service.apply(List.of(record("005930")), List.of(), null, TODAY);
 
     verify(sectorMapWriter, never()).sync(anyList(), any(), eq(SectorMapRow.SOURCE_THEME));
     verify(sectorMapWriter).sync(anyList(), eq(TODAY), eq(SectorMapRow.SOURCE_KRX));
@@ -133,6 +137,101 @@ class StockMasterServiceTest {
     assertThat(StockMasterService.effectiveSectorCode(withSector("005930", "0027", "0013"))).isEqualTo("0013");
     assertThat(StockMasterService.effectiveSectorCode(withSector("011200", "0019", "0000"))).isEqualTo("0019");
     assertThat(StockMasterService.effectiveSectorCode(withSector("900001", "0027", null))).isNull();
+  }
+
+  @Test
+  @DisplayName("한쪽 시장 파일이 비면(KOSDAQ 0건) 합계가 충분해도 반영하지 않고 실패한다 — 2026-12 이전엔 합계 1,000건만 봐 KOSDAQ 전 종목이 상폐 처리될 수 있었다")
+  void emptyMarketFileIsRejected() {
+    List<MasterRecord> kospiOnly = records(MasterFileLayout.KOSPI, 0, 2_500, "ST");
+
+    assertThatThrownBy(() -> StockMasterService.validateRecords(kospiOnly))
+        .isInstanceOf(IllegalStateException.class).hasMessageContaining("KOSDAQ").hasMessageContaining("0건");
+  }
+
+  @Test
+  @DisplayName("시장별 건수는 충분해도 주권(ST)이 하한보다 적으면(레이아웃 밀림 등) 실패하고, 정상 규모는 통과한다")
+  void stockGroupMinimum() {
+    List<MasterRecord> shifted = new ArrayList<>(records(MasterFileLayout.KOSPI, 0, 2_400, "EF"));
+    shifted.addAll(records(MasterFileLayout.KOSDAQ, 100_000, 1_800, "??"));
+    assertThatThrownBy(() -> StockMasterService.validateRecords(shifted))
+        .isInstanceOf(IllegalStateException.class).hasMessageContaining("주권(ST)");
+
+    List<MasterRecord> normal = new ArrayList<>(records(MasterFileLayout.KOSPI, 0, 950, "ST"));
+    normal.addAll(records(MasterFileLayout.KOSPI, 1_000, 1_400, "EF"));
+    normal.addAll(records(MasterFileLayout.KOSDAQ, 100_000, 1_770, "ST"));
+    StockMasterService.validateRecords(normal);
+  }
+
+  @Test
+  @DisplayName("직전 활성 대비 비활성화 예정이 5% 를 넘으면 아무것도 쓰지 않고 실패한다(비활성 종목은 분모에서 뺀다)")
+  void deactivationRatioAboveLimitIsRejectedBeforeAnyWrite() {
+    List<StockMaster> existing = new ArrayList<>();
+    for (int i = 0; i < 100; i++) {
+      existing.add(master(String.format("%06d", i)));
+    }
+    for (int i = 0; i < 50; i++) {
+      existing.add(StockMaster.builder().ticker(String.format("9%05d", i)).stockName("폐지").marketType(MarketType.KOSPI)
+          .securityGroup("ST").active(false).build());
+    }
+    when(repository.findAll()).thenReturn(existing);
+    List<MasterRecord> incoming = records(MasterFileLayout.KOSPI, 0, 94, "ST");   // 6 / 100 = 6% 사라짐
+
+    assertThatThrownBy(() -> service.apply(incoming, List.of(), null, TODAY))
+        .isInstanceOf(IllegalStateException.class).hasMessageContaining("6 / 100").hasMessageContaining("max-deactivation-ratio");
+    verify(indexMasterWriter, never()).replaceAll(anyList());
+    verify(repository, never()).saveAll(anyList());
+    verify(sectorMapWriter, never()).sync(anyList(), any(), any());
+    assertThat(existing).allMatch(m -> m.getTicker().startsWith("9") || m.isActive());
+  }
+
+  @Test
+  @DisplayName("비활성화가 상한 이내(5/100)면 정상 반영하고 사라진 종목만 비활성화한다")
+  void deactivationRatioWithinLimitApplies() {
+    List<StockMaster> existing = new ArrayList<>();
+    for (int i = 0; i < 100; i++) {
+      existing.add(master(String.format("%06d", i)));
+    }
+    when(repository.findAll()).thenReturn(existing);
+    when(historyWriter.currentHashes()).thenReturn(Map.of());
+
+    StockMasterService.MasterRefreshResult result = service.apply(records(MasterFileLayout.KOSPI, 0, 95, "ST"), List.of(), null, TODAY);
+
+    assertThat(result.delisted()).isEqualTo(5);
+    assertThat(result.delistedTickers()).containsExactlyInAnyOrder("000095", "000096", "000097", "000098", "000099");
+  }
+
+  @Test
+  @DisplayName("테마 레코드가 마스터 종목과 하나도 매칭되지 않으면 THEME 동기화를 건너뛰고 사유를 남긴다(빈 목록 동기화는 전 테마를 닫는다)")
+  void themeWithNoMatchSkipsSync() {
+    when(repository.findAll()).thenReturn(List.of(master("005930")));
+    when(historyWriter.currentHashes()).thenReturn(Map.of());
+    List<ThemeCodeRecord> themes = List.of(new ThemeCodeRecord("001", "반도체", "KR7005930003"),
+        new ThemeCodeRecord("002", "AI", "999999"));
+
+    StockMasterService.MasterRefreshResult result = service.apply(List.of(record("005930")), List.of(), themes, TODAY);
+
+    verify(sectorMapWriter, never()).sync(anyList(), any(), eq(SectorMapRow.SOURCE_THEME));
+    verify(sectorMapWriter).sync(anyList(), eq(TODAY), eq(SectorMapRow.SOURCE_KRX));
+    assertThat(result.themeSkipReason()).contains("매칭된 행이 없어");
+    assertThat(result.themeSkipped()).isEqualTo(2);
+  }
+
+  /** 그룹코드만 채운 레코드(꼬리 앞 2자리가 그룹코드라 나머지 필드는 null) */
+  private static MasterRecord record(MasterFileLayout layout, String ticker, String group) {
+    return new MasterRecord(layout, ticker, "KR7" + ticker + "000", ticker, group);
+  }
+
+  private static MasterRecord record(String ticker) {
+    return record(MasterFileLayout.KOSPI, ticker, "ST");
+  }
+
+  /** start 부터 count 개의 연속 6자리 종목코드 레코드 */
+  private static List<MasterRecord> records(MasterFileLayout layout, int start, int count, String group) {
+    List<MasterRecord> list = new ArrayList<>();
+    for (int i = start; i < start + count; i++) {
+      list.add(record(layout, String.format("%06d", i), group));
+    }
+    return list;
   }
 
   private static StockMaster withSector(String ticker, String large, String mid) {

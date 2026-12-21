@@ -44,12 +44,29 @@ class PickDeviationTest {
   @DisplayName("z 는 OPEN 기준이면 vol20 × √(3/6.5), PREV_CLOSE 기준이면 vol20 로 나눈다. vol20 이 없거나 0 이면 null")
   void zScale() {
     PickDeviation.Excess open = new PickDeviation.Excess(0.01, PickDeviation.BASIS_OPEN);
-    assertThat(PickDeviation.z(open, 0.02)).isCloseTo(0.01 / (0.02 * Math.sqrt(3.0 / 6.5)), within(1e-9));
+    assertThat(PickDeviation.z(open, 0.02, PickDeviation.HALF_DAY_SCALE)).isCloseTo(0.01 / (0.02 * Math.sqrt(3.0 / 6.5)), within(1e-9));
     PickDeviation.Excess prev = new PickDeviation.Excess(0.01, PickDeviation.BASIS_PREV_CLOSE);
-    assertThat(PickDeviation.z(prev, 0.02)).isCloseTo(0.5, within(1e-9));
-    assertThat(PickDeviation.z(open, null)).isNull();
-    assertThat(PickDeviation.z(open, 0.0)).isNull();
-    assertThat(PickDeviation.z(null, 0.02)).isNull();
+    assertThat(PickDeviation.z(prev, 0.02, PickDeviation.HALF_DAY_SCALE)).isCloseTo(0.5, within(1e-9));
+    assertThat(PickDeviation.z(open, null, PickDeviation.HALF_DAY_SCALE)).isNull();
+    assertThat(PickDeviation.z(open, 0.0, PickDeviation.HALF_DAY_SCALE)).isNull();
+    assertThat(PickDeviation.z(null, 0.02, PickDeviation.HALF_DAY_SCALE)).isNull();
+  }
+
+  @Test
+  @DisplayName("σ 시간 스케일은 개장→12:00 경과 기준: 09:00 개장 √(3/6.5), 10:00 개장 √(2/6.5) — 같은 초과라도 10:00 개장일 z 가 √1.5(≈1.22)배 크다(고정 3시간은 과소)")
+  void openScaleFollowsMarketOpen() {
+    assertThat(PickDeviation.openScale(PickDeviation.REGULAR_OPEN)).isCloseTo(Math.sqrt(3.0 / 6.5), within(1e-12));
+    assertThat(PickDeviation.HALF_DAY_SCALE).isEqualTo(PickDeviation.openScale(java.time.LocalTime.of(9, 0)));
+    assertThat(PickDeviation.openScale(PickDeviation.LATE_OPEN)).isCloseTo(Math.sqrt(2.0 / 6.5), within(1e-12));
+    assertThat(PickDeviation.openScale(null)).as("모르면 정규 개장").isEqualTo(PickDeviation.HALF_DAY_SCALE);
+    assertThat(PickDeviation.openScale(java.time.LocalTime.of(13, 0))).as("점검 이후 개장은 정규 개장으로").isEqualTo(PickDeviation.HALF_DAY_SCALE);
+
+    PickDeviation.Excess open = new PickDeviation.Excess(0.01, PickDeviation.BASIS_OPEN);
+    double regular = PickDeviation.z(open, 0.02, PickDeviation.openScale(PickDeviation.REGULAR_OPEN));
+    double late = PickDeviation.z(open, 0.02, PickDeviation.openScale(PickDeviation.LATE_OPEN));
+    assertThat(late / regular).isCloseTo(Math.sqrt(1.5), within(1e-9));
+    PickDeviation.Excess prev = new PickDeviation.Excess(0.01, PickDeviation.BASIS_PREV_CLOSE);
+    assertThat(PickDeviation.z(prev, 0.02, PickDeviation.openScale(PickDeviation.LATE_OPEN))).as("PREV_CLOSE 는 하루 σ 그대로").isCloseTo(0.5, within(1e-9));
   }
 
   @Test
@@ -82,7 +99,7 @@ class PickDeviationTest {
   void marketDragWithoutExcess() {
     double sigma = 0.02 * PickDeviation.HALF_DAY_SCALE;
     // 픽 −3%, 지수 −3% → 초과 0·z 0, zMove = −0.03/σ ≈ −2.2 → 시장과 함께 빠졌다
-    Double zMove = PickDeviation.zOf(-0.03, PickDeviation.BASIS_OPEN, 0.02);
+    Double zMove = PickDeviation.zOf(-0.03, PickDeviation.BASIS_OPEN, 0.02, PickDeviation.HALF_DAY_SCALE);
     assertThat(zMove).isCloseTo(-0.03 / sigma, within(1e-9));
     assertThat(PickDeviation.classify(PickDirection.LONG, -0.03, 0.0, 0.0, zMove, Z)).isEqualTo(PickNoteClass.MARKET_DRAG);
     // 경계: zMoveS 가 정확히 −임계
@@ -95,9 +112,9 @@ class PickDeviationTest {
     assertThat(PickDeviation.classify(PickDirection.AVOID, -0.03, 0.0, 0.0, -2.2, Z)).isEqualTo(PickNoteClass.FLAT);
     // zMove 없음(σ 결손) → 첫 규칙만 건너뛰고 FLAT
     assertThat(PickDeviation.classify(PickDirection.LONG, -0.03, 0.0, 0.0, null, Z)).isEqualTo(PickNoteClass.FLAT);
-    assertThat(PickDeviation.zOf(-0.03, PickDeviation.BASIS_OPEN, null)).isNull();
-    assertThat(PickDeviation.zOf(null, PickDeviation.BASIS_OPEN, 0.02)).isNull();
-    assertThat(PickDeviation.zOf(-0.03, PickDeviation.BASIS_PREV_CLOSE, 0.02)).isCloseTo(-1.5, within(1e-9));
+    assertThat(PickDeviation.zOf(-0.03, PickDeviation.BASIS_OPEN, null, PickDeviation.HALF_DAY_SCALE)).isNull();
+    assertThat(PickDeviation.zOf(null, PickDeviation.BASIS_OPEN, 0.02, PickDeviation.HALF_DAY_SCALE)).isNull();
+    assertThat(PickDeviation.zOf(-0.03, PickDeviation.BASIS_PREV_CLOSE, 0.02, PickDeviation.HALF_DAY_SCALE)).isCloseTo(-1.5, within(1e-9));
   }
 
   @Test
@@ -120,8 +137,8 @@ class PickDeviationTest {
     assertThat(PickDeviation.classify(PickDirection.LONG, 0.03, null, 2.0, 2.4, Z)).isEqualTo(PickNoteClass.FLAT);
     // 시가 없음 → vol20 은 있어도 z 는 PREV_CLOSE 기준(하루 σ)이라 더 보수적으로 FLAT 이 된다
     PickDeviation.Excess fallback = PickDeviation.excess(null, null, 1.2, 0.4);
-    Double z = PickDeviation.z(fallback, 0.01);
-    Double zMove = PickDeviation.zOf(0.012, fallback.basis(), 0.01);
+    Double z = PickDeviation.z(fallback, 0.01, PickDeviation.HALF_DAY_SCALE);
+    Double zMove = PickDeviation.zOf(0.012, fallback.basis(), 0.01, PickDeviation.HALF_DAY_SCALE);
     assertThat(z).isCloseTo(0.8, within(1e-9));
     assertThat(zMove).isCloseTo(1.2, within(1e-9));
     assertThat(PickDeviation.classify(PickDirection.LONG, 0.012, fallback.value(), z, zMove, Z)).isEqualTo(PickNoteClass.FLAT);

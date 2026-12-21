@@ -67,7 +67,9 @@ public class AdvisorGateService {
     }
     boolean alreadyDone = adviceWriter.find(baseDate, AdviceKind.DAILY, AdviceVariant.LIVE).isPresent();
     if (alreadyDone) {
-      return new Decision(true, true, true, false, DataQuality.OK, "이미 판단이 있습니다: " + baseDate);
+      // 다른 필드의 뜻은 그대로(DAILY 는 멱등 종료, 입력은 준비됨으로 본다). 품질만은 실제 DAILY 수집 결과로 평가한다 — 이 판정을 그대로 쓰는
+      // H20·H60·H180·ADHOC 가 결손일(VALUATION 실패 등)에도 OK 로 기록돼 학습 제외 표시가 빠지던 결함(2026-12-21)
+      return new Decision(true, true, true, false, qualityOf(dailyRun(baseDate)), "이미 판단이 있습니다: " + baseDate);
     }
     boolean today = baseDate.equals(MarketClock.today());
     boolean pastDeadline = today && !nowKst.isBefore(properties.getAdvise().getDeadline());

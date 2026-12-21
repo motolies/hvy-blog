@@ -29,6 +29,7 @@
 - prod 는 위 advisor 스케줄러가 전부 `true` 다(`application.yml` prod 문서).
 - default(로컬) 문서는 전부 `false` 다.
 - `stock-macro`·`stock-eventfeed` 는 prod 에서도 아직 `false` 다(§1.5).
+- 영업일 판정(`MarketCalendarService.isTradingDay` — 게이트·MORNING_CHECK·MORNING_ADVISE·INTRADAY·`TradingCalendar` 가 공통으로 쓴다): 오늘 이전 날짜는 `vw_stock_market_calendar`(KOSPI 지수 일봉 날짜 = 실제 거래 발생일)가 정본이고, 오늘·미래와 뷰가 덮지 않는 구간은 휴장일 테이블(없으면 평일=개장)이다. 2026-12 전에는 과거도 휴장일 테이블만 봐서 테이블에 빠진 임시공휴일을 개장일로 판정해 과거 기준일 실행이 오경보·SKIP 할 수 있었다.
 
 아래 표는 원래 일일 흐름의 상세다.
 
@@ -50,7 +51,7 @@
 | 축 | 원천 | 누가 정하나 | 채점 |
 |---|---|---|---|
 | **관측 기준일** `dataAsOf` | 국내 종가 = 기준일, 수급(당일 잠정), 섹터 MV, 미국 지수 = **T-1 마감**(FX 제외 지수 심볼의 최소 날짜, `globalAgeTradingDays` 2 이상이면 Slack ⚠️) | 데이터 | — |
-| **적용 구간** `window` | 진입 D+1 시가 ~ 청산 D+h 종가. `TradingCalendar`(휴장일 테이블, 미수집 날짜는 평일=개장) 로 **예정** 계산, 실제는 채점 시 `vw_stock_market_calendar` 로 재확정 | 캘린더 | 픽·INDEX 채점 창 |
+| **적용 구간** `window` | 진입 D+1 시가 ~ 청산 D+h 종가. `TradingCalendar`(영업일 판정 — 미래는 휴장일 테이블, 미수집 날짜는 평일=개장) 로 **예정** 계산, 실제는 채점 시 `vw_stock_market_calendar` 로 재확정 | 캘린더 | 픽·INDEX 채점 창 |
 | **중기 추세** `market.trend` | 지수별(0001·1001) 규칙 라벨 BULL/SIDEWAYS/BEAR — 성분 5개(종가/MA20, MA20/MA60, MA60/MA120, 60일 수익률 ±5%, MA20 상회 종목 비율 ≥0.60/≤0.40) 각 −1/0/+1 의 합이 ≥+2 강세, ≤−2 약세. **confirm-days(2) 연속 같은 raw 라벨일 때만 전환**(휩소 방지). 정의는 `TrendSql` 하나이고 판단·채점·기저율이 공유 | 규칙(LLM 이 바꿀 수 없음) | 라벨 자체는 정답이므로 채점 대상 아님 |
 | **추세 지속 전망** `trendOutlook` | 지수별 `persist`(WITHIN_5D / ABOUT_20D / BEYOND_20D) + `confidence` + `invalidation`(NONE / BELOW_MA20 / BELOW_MA60 / ABOVE_MA20 / ABOVE_MA60 — 수치 레벨은 받지 않는다) | LLM | h=20 진단 패스에서 `TREND`·`TREND_INV` (§7) |
 
@@ -103,7 +104,7 @@
 
 **축 A — 섹터 기간 모멘텀(advice-v6).** 원천은 `mv_stock_index_metric` 의 **KOSPI 업종 지수** 행(`tb_stock_sector_map.sector_code` = `tb_stock_index_daily.index_code`, 이미 `ret_5d/20d/60d` 계산됨). 업종 지수는 KOSPI 종목만으로 구성된 시총가중 공식 지수라 기존 `mv_stock_sector_daily` 동일가중(양시장, KOSDAQ 종목 수가 지배)과 KOSPI 후보의 불일치가 사라진다. sectors 표에 `rs5/rs20/rs60`(업종 지수 − KOSPI 0001, 소수), `mom`(세 구간 백분위 평균, members≥5 섹터끼리, 등가중·튜닝 금지), `consistent`(rs5>0∧rs20>0∧rs60>0), `overheated`(업종 5일 수익률 > `overheated-sigma`(2.0)×σ5d(0001)) 가 **맨 뒤에** 붙고 top 8 정렬이 `cw5`→`mom` 으로 바뀌었다. 후보 행에도 `secRs60`·`secCons`(1/0/null — 업종 지수 없으면 null) 를 실어 LLM 이 두 표를 조인하지 않게 한다. 정량 시그널 `SECTOR_MOM_20D`·`SECTOR_MOM_60D`(feat CTE `sector_rs_20d/60d`, base 0.05, IC 학습) 는 시드에 있지만 **활성 세트에 행이 없어 `IC_BACKFILL` 재실행 전엔 점수에서 빠진다**(프롬프트 특징은 즉시). 주도 섹터 enum 은 후보가 있는 섹터로 한정(bottom 을 고를 수 없음), `SectorCall.consistent` 저장 → SECTOR 채점 consistent 분할(§7). 가드는 `secCons=0` 또는 `overheated` 섹터 LONG 픽의 확신을 `non-consistent-conviction-cap`(0.70) 으로 **기계 클램프**(stats `capNonConsistent`·`capOverheated`) — 프롬프트 문구만으로 두지 않는다. 지수가 없는 섹터는 rs·mom null·consistent false 로 규칙 8 폴백("3구간 초과 미충족" reason) 경로만 돈다.
 
-**축 B — 12:00 오답노트(note-v1).** `IntradayCheckJob` 을 `AdvisorSteps` 로 단계화: `INDEX`(격리, 지수 2+벤치) → `PICKS`(필수, KIS 조회·정량·`PickDeviation.classify` 결정론 분류, `KisPriceResponse.Output` 에 시가·고저·기준가 맨 뒤 추가) → `REFLECT`(격리, FLAT 아닌 픽만 assist 1회, `intraday-note-system-v1.md`·`NoteSchemaFactory`, 전부 FLAT 이거나 `note.enabled=false` 면 SKIPPED) → `SAVE`(필수, check 1행) → `NOTES`(격리, note N행 — 노트 테이블이 아직 없어도(배포 전) 기존 점검은 산다) → `PUBLISH`(격리, Slack 픽 줄 ≤10). 어느 격리 단계가 죽어도 일치율·판정·Slack 은 유지되고 run 은 PARTIAL. 정량: `sinceOpen = current/open−1`(**진입가 대비, 1차 지표** — D+1 시가 진입 규약과 정합), `excess = sinceOpen − benchSinceOpen`(지수 시가 있으면 OPEN 기준, 없으면 전일 대비 차 PREV_CLOSE 폴백 → `tags_json.excessBasis`), `z = excess / (vol20×√(3/6.5))`. 분류 `PickNoteClass`: FLAT(\|z\|<1, 회고 생략) · ON_TRACK(방향 일치) · MARKET_DRAG(시장 동반 하락 — 지수 대비 초과는 작지만 픽 자체가 유의하게 하락, 자체 등락 z ≤ −임계) · IDIOSYNCRATIC(지수 대비 −1σ 이상 뒤처짐) · OVERSHOOT(z≥2, 되돌림 경고), AVOID 는 부호 반전. 회고 출력 {deviation ≤120·why ≤200·hypothesis ≤120(티커·종목명·날짜 금지 — 위반은 null 저장)·tags{signals⊂SignalCode, sector, regime}}. 테이블은 **append-only·bitemporal**: `UNIQUE(check_id, ticker)`, 12:00 관측을 UPSERT 로 덮지 않고, 집계는 (advice, ticker) 별 `noted_at` 가장 이른 행(정규 점검 밖 `offHours=true` 는 기록만). `ScoreJob` 이 h=5 PROVISIONAL 저장 직후 `finalize` — `final_excess = excess_ret`, `status = sign(excess_rate)==sign(final_excess) ? CONFIRMED : REFUTED`(12:00 초과가 없던 행은 OPEN 유지 + finalized_at 만). 직후 호출이 격리 실패했던 판단은 `ScoreJob` 의 `NOTE_SWEEP` 단계(OPEN·미확정 노트가 있는 판단을 매 run 훑어 재시도, 결정 호라이즌 채점이 없으면 0건)가 보충한다. 12:00 값은 이 테이블에만 살고 픽·후보·채점·IC·교훈 SQL 은 읽지 않는다(`AdvisorSqlBoundaryTest` 가 소스 문자열로 단언).
+**축 B — 12:00 오답노트(note-v1).** `IntradayCheckJob` 을 `AdvisorSteps` 로 단계화: `INDEX`(격리, 지수 2+벤치) → `PICKS`(필수, KIS 조회·정량·`PickDeviation.classify` 결정론 분류, `KisPriceResponse.Output` 에 시가·고저·기준가 맨 뒤 추가) → `REFLECT`(격리, FLAT 아닌 픽만 assist 1회, `intraday-note-system-v1.md`·`NoteSchemaFactory`, 전부 FLAT 이거나 `note.enabled=false` 면 SKIPPED) → `SAVE`(필수, check 1행) → `NOTES`(격리, note N행 — 노트 테이블이 아직 없어도(배포 전) 기존 점검은 산다) → `PUBLISH`(격리, Slack 픽 줄 ≤10). 어느 격리 단계가 죽어도 일치율·판정·Slack 은 유지되고 run 은 PARTIAL. 정량: `sinceOpen = current/open−1`(**진입가 대비, 1차 지표** — D+1 시가 진입 규약과 정합), `excess = sinceOpen − benchSinceOpen`(지수 시가 있으면 OPEN 기준, 없으면 전일 대비 차 PREV_CLOSE 폴백 → `tags_json.excessBasis`), `z = excess / (vol20×√(경과/6.5))`(경과 = 개장→12:00, 정규 3시간·연중 첫 거래일과 `advisor.intraday.late-open-dates` 는 10:00 개장이라 2시간). 분류 `PickNoteClass`: FLAT(\|z\|<1, 회고 생략) · ON_TRACK(방향 일치) · MARKET_DRAG(시장 동반 하락 — 지수 대비 초과는 작지만 픽 자체가 유의하게 하락, 자체 등락 z ≤ −임계) · IDIOSYNCRATIC(지수 대비 −1σ 이상 뒤처짐) · OVERSHOOT(z≥2, 되돌림 경고), AVOID 는 부호 반전. 회고 출력 {deviation ≤120·why ≤200·hypothesis ≤120(티커·종목명·날짜 금지 — 위반은 null 저장)·tags{signals⊂SignalCode, sector, regime}}. 테이블은 **append-only·bitemporal**: `UNIQUE(check_id, ticker)`, 12:00 관측을 UPSERT 로 덮지 않고, 집계는 (advice, ticker) 별 `noted_at` 가장 이른 행(정규 점검 밖 `offHours=true` 는 기록만). `ScoreJob` 이 h=5 PROVISIONAL 저장 직후 `finalize` — `final_excess = excess_ret`, `status = sign(excess_rate)==sign(final_excess) ? CONFIRMED : REFUTED`(12:00 초과가 없던 행은 OPEN 유지 + finalized_at 만). 결정 호라이즌 채점은 끝났는데 픽의 초과수익이 없으면(MISSING·벤치 결측) 그 픽 노트도 같은 규약으로 닫는다(`PickNoteRepository.closeWithoutExcess` — 상태 OPEN·final_excess NULL 그대로, finalized_at 만) — 확정 집계·`OPEN 노트 10영업일 초과` 경보·NOTE_SWEEP 대상에서 빠진다. 결정 호라이즌 채점 행이 아직 없으면 건드리지 않는다. 직후 호출이 격리 실패했던 판단은 `ScoreJob` 의 `NOTE_SWEEP` 단계(OPEN·미확정 노트가 있는 판단을 매 run 훑어 재시도, 결정 호라이즌 채점이 없으면 0건)가 보충한다. 12:00 값은 이 테이블에만 살고 픽·후보·채점·IC·교훈 SQL 은 읽지 않는다(`AdvisorSqlBoundaryTest` 가 소스 문자열로 단언).
 
 **축 C — 2계층 메모리.** 빠른 층 = `recentOutcomes`(`RecentOutcomesService`): 기준일 앞 `note.window-trading-days`(20) 거래일의 확정 노트를 `finalized_at·noted_at ≤ 기준일 note.cutoff(20:00 KST)` 로 읽어(사후 재실행에서 미래 확정 차단) `class × secCons` 빈도표 `{windowTradingDays, finalizedAsOf, columns:[class,secCons,n,confirmRate,meanFinalExcess,se,underpowered], rows}` 로 만든다. 확정 노트 < `min-finalized`(10) 이면 블록 생략(run 메타 `skip.NOTES`), 행은 n 상위 `max-rows`(5), `underpowered = n<30`, secCons 없음은 `"-"`. 프롬프트 위치는 scoreboard 뒤·lessons 앞, 지시는 "확신을 **한 단계(0.05) 안에서만**, underpowered 는 참고만, 종목 추가·제거·순위 변경 금지". 느린 층 = scoreboard·lessons(300 게이트 그대로). 헤더 `memory_json = {recentOutcomes: 행수, lessons: [id], scoreboard: bool}` 은 **하나도 실리지 않으면 NULL**(NOMEM 섀도도 NULL) — `AdviceWriter.firstMemoryAdviceDate()`(LIVE 의 MIN(base_date) WHERE memory_json IS NOT NULL) 가 NOMEM 창의 시작점이다. `SHADOW_NOMEM` 실행 조건은 `memoryInjected && nomemShadowOpen(baseDate)`(첫 메모리 판단일 + `shadow.nomem-weeks`(8) 이내, NONEWS 와 동형) 로 바뀌어 **2026-09-21 까지 `nomem-weeks` 를 읽는 코드가 없어 NOMEM 이 영구 병행이던 결함이 수정**됐다(skip 사유 "메모리 미주입"/"섀도 기간 종료"). 300 전에는 scoreboard·lessons 가 비어 NOMEM = "노트만 뺀 것" 이라 정확히 1요인이다. 주간 보고 KPI 블록에 `LIVE vs NOMEM(최근 4주): 픽 Jaccard 평균·|Δconviction| 평균 (n=일수)` 와 `OPEN 노트 10영업일 초과: N건`(finalize 정지 경보, `PickNoteRepository.countStaleOpen`) 2줄이 붙는다(`MEMORY` 단계, 격리). 교훈 셀의 t 는 base_date 클러스터 se(`LessonService.clusterT`, D<2 → 0, `Cell.nDays`) 로 바뀌었고 `lesson-system-v2.md` 에 설명 한 줄만 보탰다(스키마 불변, 버전 유지).
 
@@ -274,7 +275,7 @@ M1~M8 은 브랜치 스택 한 줄이다: `e9dc4f2`(M1) → `07dd2d2`(M2) → `3
 
 **M4 아침 재판정(advice-morning-v1).** 저녁 DAILY LIVE 를 **같은 base_date·같은 진입/청산 창**으로 다시 본다. 그래서 `MORNING − DAILY` 가 밤사이 정보의 가치를 재는 대응 비교가 된다(섀도 불필요).
 
-- 입력: 저녁 입력 스냅샷 + 밤사이 블록(미국 r1·β 갭·환율·섹터 연동 심볼 z·07:30 점검). 미국 데이터는 현지일 < 오늘만 쓴다.
+- 입력: 저녁 입력 스냅샷 + 밤사이 블록(미국 r1·β 갭·환율·섹터 연동 심볼 z·07:30 점검). 미국 데이터는 현지일 < 오늘만 쓴다. r1 은 국내 직전 거래일 이후 미국 세션들의 누적 수익률이다(§1.2).
 - LLM 은 **매일** 호출한다. 트리거(|예상 갭| ≥ σ₁d, 섹터 연동 |z| ≥ `morning.sector-sigma-multiple`(2.0), CAUTION)는 호출 여부를 가르지 않고 `diff_json.triggers` 에만 남긴다.
 - 가드 `MorningAdviceGuard`
   - KEEP/DROP 은 저녁 픽 안에서, ADD 는 저녁 후보 − 픽 안에서만 허용한다.
@@ -307,11 +308,12 @@ M1~M8 은 브랜치 스택 한 줄이다: `e9dc4f2`(M1) → `07dd2d2`(M2) → `3
   - `tb_advisor_weight_set.horizon_days`(맨 뒤)가 생겼고, 활성 유니크는 호라이즌마다 1개다(migrate `_02`).
 - 학습
   - `SignalIcService` 는 IC 대상 호라이즌마다 증분을 따로 돈다(서로 격리).
+  - 월 청크가 실패하면 그 지점에서 멈추고 뒤 청크는 돌리지 않는다(청크 단계 FAILED → run PARTIAL, 메타 `icFailedFrom`·경고). 증분은 저장된 마지막 기준일 다음 날부터 시작하므로 다음 증분이 실패 구간부터 다시 계산한다 — 2026-12 전엔 뒤 청크를 계속 돌려 실패 구간이 그 뒤 저장분에 가려 영구 공백이 됐다.
   - `proposeWeightSet(h)` 는 그 호라이즌 창·n_eff 게이트를 쓴다. 첫 학습은 DAILY 사전 가중치에서 출발한다.
   - WEEKLY_REVIEW 는 학습 호라이즌마다 WEIGHTS 단계를 돈다.
 - 스크리닝 `screen(kind)` 는 그 호라이즌 세트가 없으면 empty 를 돌려준다. H20 은 SKIPPED 로 닫히고, **DAILY 세트로 폴백하지 않는다**.
 - API
-  - `POST /jobs/IC_BACKFILL?horizon=`: 생략하면 학습 호라이즌 전부(5·20). 각 호라이즌의 BACKFILL 세트를 만들어 **그 호라이즌 안에서 즉시 활성화**한다(n_eff 미달이면 warning 만 남기고 세트는 없다).
+  - `POST /jobs/IC_BACKFILL?horizon=`: 생략하면 학습 호라이즌 전부(5·20). 각 호라이즌의 BACKFILL 세트를 만들어 **그 호라이즌 안에서 즉시 활성화**한다(n_eff 미달이면 warning 만 남기고 세트는 없다). 청크가 실패한 호라이즌은 미계산 구간이 남으므로 세트를 만들지도 활성화하지도 않는다(기존 활성 세트 유지) — 경고의 `IC_BACKFILL?baseDate=<실패 청크 시작일>&horizon=h` 로 다시 실행한다(IC 저장은 upsert 라 멱등).
   - `GET /weights?horizon=`, `/weights/sets?horizon=`, `/scores/ic?horizon=`
   - `GET /scores/summary?kind=&horizon=`: 기본 DAILY·5 로 기존 결과와 같다.
 
@@ -360,7 +362,8 @@ MCP 2차 점검(17건)에서 남은 결함을 고쳤다. 판정·조치 전체�
 19:30 판단 시점의 미국 데이터는 **T-1 현지일 마감**이며 이미 국내 종가에 반영된 과거다(미국 당일 세션은 22:30 개장). 그래서 판단 입력에는 **연동 강도만** 넣고, 미국 정보가 전방인 유일한 구간인 **07:30 아침 점검**에서 예측 가치를 취한다.
 
 - 입력 `market.link[{kr, us, beta, corr, n}]`(`GlobalLinkService`): 쌍은 yml `advisor.morning.link-pairs`(기본 KOSPI:SPX·SOX, KOSDAQ:COMP·SOX), 창 60 국내 거래일. **정렬**: 국내 d일 수익률 ↔ 현지일 ∈ [국내 직전 거래일, d−1] 인 미국 세션(월요일 ↔ 금요일). 그 구간에 미국 세션이 없으면(미국 휴장) 짝을 짓지 않는다 — 같은 미국 수익률을 두 국내일에 재사용하지 않기 위해서다. `market.global` 에 r20/r60 이 붙었고, 조회 필터가 `현지일 < 기준일` 로 바뀌어 사후 재실행(`baseDate=`)에서도 밤사이 결과가 새어 들지 않는다(v2 까지의 결함).
-- 아침 점검(`MorningCheckJob`): 대상 = 직전 영업일 LIVE. 예상 갭 = β(지수별 주 심볼, 기준일 기준) × 밤사이 미국 1일 수익률, 임계 = `sigma-multiple`(1.0) × σ_1d(직전 60일). |갭| < 임계 → **HOLD**, 어제 방향과 같은 부호 → **REINFORCE**, 반대 부호(또는 NEUTRAL 예측에 큰 갭) → **CAUTION**. 전체 판정은 지수별 중 가장 심각한 것. 기준일에 미국이 휴장이면 새 정보가 없으므로 HOLD 로 기록만, 미국 데이터가 `max-us-lag-days`(4) 보다 오래되면 SKIPPED. **원 판단·픽·채점은 그대로** — 점검은 `tb_advisor_morning_check` 별도 행이고 관리자 `GET /advices/{id}` 의 `morningCheck` 로 보인다.
+- 밤사이 미국 수익률 r1(`GlobalLinkService.overnight`, 아침 점검·아침 재판정 공통): 가장 최근 세션(현지일 < 오늘)의 종가 ÷ 국내 직전 거래일 이전 마지막 세션 종가 − 1 — 국내 직전 거래일 이후 미국 세션들의 누적이다. 평소(세션 1개)는 1일 수익률과 같고, 국내 연휴 뒤 첫 거래일에는 연휴 동안의 세션이 모두 반영된다(2026-12 전엔 마지막 세션 하루치만). 구간에 세션이 없으면(미국 휴장) 마지막 세션의 1일 수익률을 그대로 둔다. β 추정(`market.link`)의 쌍 정의는 바꾸지 않았다.
+- 아침 점검(`MorningCheckJob`): 대상 = 직전 영업일 LIVE. 예상 갭 = β(지수별 주 심볼, 기준일 기준) × 밤사이 미국 수익률 r1, 임계 = `sigma-multiple`(1.0) × σ_1d(직전 60일). |갭| < 임계 → **HOLD**, 어제 방향과 같은 부호 → **REINFORCE**, 반대 부호(또는 NEUTRAL 예측에 큰 갭) → **CAUTION**. 전체 판정은 지수별 중 가장 심각한 것. 기준일에 미국이 휴장이면 새 정보가 없으므로 HOLD 로 기록만, 미국 데이터가 `max-us-lag-days`(4) 보다 오래되면 SKIPPED. **원 판단·픽·채점은 그대로** — 점검은 `tb_advisor_morning_check` 별도 행이고 관리자 `GET /advices/{id}` 의 `morningCheck` 로 보인다.
 - `SignalCode.GLOBAL_LINK` 종목 시그널은 채우지 않는다(종목별 매핑 없음, 고β 는 강세장에 좋고 약세장에 나쁘므로 IC 부호가 국면에 따라 뒤집힘). VIX·미국 10년물은 `KisOverseasSymbolManualTest` 로 KIS 가 심볼을 주는지 실측한 뒤 yml `kis.overseas.symbols` 에만 추가하면 된다.
 
 ## 2. 설정 (application.yml)
@@ -376,7 +379,7 @@ MCP 2차 점검(17건)에서 남은 결함을 고쳤다. 판정·조치 전체�
 | `spring.ai.anthropic.api-key` | `${ANTHROPIC_API_KEY:}` | Claude(1순위 공급자) Console API 키. 비면 Claude 를 건너뛰고 OpenAI 로만 부른다. Spring AI Anthropic 모듈은 없고 키 자리만 쓴다(§14) |
 | `advisor.claude.enabled` | `${ADVISOR_CLAUDE_ENABLED:true}` | false = OpenAI 만(롤백 스위치) |
 | `advisor.claude.judge` / `assist` / `chat` | `${ADVISOR_CLAUDE_JUDGE_MODEL:claude-opus-5-5}` 등 | 역할별 Claude 모델 ID. chat 이 비면 assist |
-| `advisor.claude.*-max-tokens` | 16000 / 8000 / 8000 | Claude `max_tokens`(thinking 포함). 비스트리밍이라 16000 이하. 잘리면 잡 FAILED(폴백 안 함) |
+| `advisor.claude.*-max-tokens` | yml 50000 / 50000 / 50000 (yml 이 없을 때 코드 기본 16000 / 8000 / 8000) | Claude `max_tokens`(thinking 포함). 잘리면 잡 FAILED(폴백 안 함). 비스트리밍이지만 SDK(anthropic-java 3.8)는 클라이언트 기본 timeout 이 실려 있어 max_tokens 로 요청을 거부하지 않는다 — 실제 상한은 응답 타임아웃(`timeout-seconds` 300초, 채팅 `chat-timeout-seconds` 90초). 2026-12-21 기준 최근 30일 전 호출 46초 이내·폴백 0건이라 값은 유지 |
 | `advisor.claude.*-effort` | high / medium / medium | `output_config.effort`. 공백이면 미전송 = 서버 기본 |
 | `advisor.claude.max-retries` / `timeout-seconds` | 2 / 300 | `ClaudeMessagesClient` 재시도(429·408·409·5xx·529 만, Retry-After ≤30s) / `claudeApiRestClient` 응답 타임아웃. 타임아웃·연결 실패는 재시도 없이 폴백 |
 | `advisor.claude.chat-timeout-seconds` | 90 | **채팅 봇 전용** Claude 응답 타임아웃(`claudeChatApiRestClient`). `advisor.chat.answer-timeout-seconds`(180)보다 충분히 짧아야 한다 — 이 값 + 60 이 그 값을 넘거나 0(무한 대기)이면 기동 로그에 WARN. 채팅의 Claude 재시도는 `max-retries` 와 1 중 작은 값(§14.1) |
@@ -433,7 +436,7 @@ MCP 2차 점검(17건)에서 남은 결함을 고쳤다. 판정·조치 전체�
 
 ## 3. 배포 절차 (처음 1회)
 
-1. Slack 워크스페이스에 `#hvy-advisor` 채널 생성(없으면 발행 실패가 로그로만 남는다).
+1. Slack 워크스페이스에 `#hvy-advisor` 채널 생성(없으면 매 잡이 발행 실패로 PARTIAL 이 되어 #hvy-notify 로 경고가 온다 — 2026-12-21 전에는 warn 만 남고 SUCCESS 였다).
 2. env: `OPENAI_API_KEY`, `ADVISOR_JUDGE_MODEL`, `ADVISOR_ASSIST_MODEL`, `ADVISOR_ENABLED=true`. 모델 ID 는 OpenAI 모델 목록에서 확정. Claude 를 1순위로 쓰려면 `ANTHROPIC_API_KEY` 를 더한다(§14 — 둘 중 하나만 있어도 잡은 돈다).
 3. psql: `db/advisor-schema.sql` → `db/advisor-seed.sql` (재실행 안전; v3 의 `tb_advisor_morning_check` 는 `CREATE TABLE IF NOT EXISTS` 라 재적용으로 생긴다). **advice-v2 를 기존 설치에 올릴 때**는 같은 파일 하단의 마이그레이션 블록(`ALTER TABLE tb_advisor_advice ADD COLUMN IF NOT EXISTS trend_kospi …`, `tb_advisor_call_score.predicted/actual_dir VARCHAR(20)`, `event_date`)이 함께 실행되는지 확인한다 — `predicted` 확대를 빠뜨리면 `BEYOND_20D`(10자) 저장이 조용히 실패한다. stock 쪽은 `cat db/stock-derived-rebuild.sql db/stock-derived.sql | psql -1` 로 breadth MV 를 만든다.
    추세 임계 점검(10년 라벨 분포, 목표 강세≈40 / 보합≈35 / 약세≈25%):
@@ -491,14 +494,14 @@ SELECT stage, status, COUNT(*) FROM tb_advisor_candidate_score WHERE horizon_day
 | 상황 | 채널 | 멘션 |
 |---|---|---|
 | 일일 추천 / 아침 점검 / 장중 점검 / 주간 보고 | #hvy-advisor | 없음 |
-| run PARTIAL(가드 제거율 >30%, 섀도·발행 실패, 채점 단계 실패) | #hvy-notify | 없음 |
+| run PARTIAL(가드 제거율 >30%, 섀도·발행 실패(6개 잡 공통 — `markPartial`), 채점 실패(단계, 또는 판단 단위 `SCORE:<adviceId>`), IC 청크 실패) | #hvy-notify | 없음 |
 | 잡 예외, 스케줄 트리거 거부(설정 누락·이미 실행 중), 마감 초과 DAILY 미완료 | #hvy-error | 있음 |
 | 채팅 봇 WebSocket 끊김/오류(쿨다운 당 1회), Socket Mode 시작 실패 | #hvy-notify | 없음 |
 | 채팅 봇 질문 단위 실패·예산 거부 | (경보 없음 — 스레드 답글 한 줄 + ⚠ 리액션, tb_advisor_chat FAILED/SKIPPED) | — |
 
 대응: 트리거 거부 → 원인 해소 후 `POST /jobs/{jobType}`; 마감 초과 → 수집 복구 후 `POST /jobs/ADVISE?baseDate=YYYY-MM-DD`(같은 날 LIVE 가 이미 있으면 SKIPPED → 필요 시 `DELETE /advices/{id}` 후 재실행).
 
-**진행 확인·중단(2026-09-13)**: run 은 단계·IC 청크 경계마다 메타를 저장하므로 `GET /runs/{id}` 의 `metadata.steps`(`IC:2026-08` …)가 실시간으로 늘어난다. 오래 도는 run 은 `POST /api/advisor/admin/runs/{id}/cancel` — run 은 즉시 CANCELED 가 되고 잡은 **다음 단계·청크 경계**에서 멈춘다(알림 없음, 같은 잡 재트리거는 advisorExecutor 가 직렬화). 협조적 취소는 실행 중인 SQL 한 건은 끊지 못하므로 그 경우만 PG 에서 직접 끊는다:
+**진행 확인·중단(2026-09-13)**: run 은 단계·IC 청크 경계마다 메타를 저장하므로 `GET /runs/{id}` 의 `metadata.steps`(`IC:2026-08` …)가 실시간으로 늘어난다. 오래 도는 run 은 `POST /api/advisor/admin/runs/{id}/cancel` — run 은 즉시 CANCELED 가 되고 잡은 **다음 단계·청크 경계**에서 멈춘다(알림 없음). 옛 본문이 빠져나오기 전에는 같은 잡 재트리거가 409(`runningRunId` = 취소한 run)로 거부된다 — 오케스트레이터가 잡 유형별 실행 중 본문을 JVM 안에서 기억한다(2026-12-21, 그 전에는 옛 본문과 새 run 이 겹칠 수 있었다). run 상태 전이(종료·취소)와 진행 메타·사용량 저장은 조건부 UPDATE 라 진행 저장이 CANCELED 를 RUNNING 으로 되돌리지 않고, 본문이 Error 를 던지거나 종료 기록이 한 번 실패해도 1회 재시도로 run 을 닫는다(끝내 실패하면 #hvy-error 에 "종료 기록 실패"). 협조적 취소는 실행 중인 SQL 한 건은 끊지 못하므로 그 경우만 PG 에서 직접 끊는다:
 ```sql
 SELECT pid, now() - query_start AS elapsed, left(query, 120) FROM pg_stat_activity WHERE state <> 'idle' AND query ILIKE '%vw_stock_market_calendar%';
 SELECT pg_cancel_backend(<pid>);   -- 끊긴 단계는 FAILED 로 격리되고 잡은 다음 단계로 진행한다
@@ -510,6 +513,7 @@ SELECT pg_cancel_backend(<pid>);   -- 끊긴 단계는 FAILED 로 격리되고 �
 - 배당락(DIVIDEND, 계수 없음)은 현금배당/진입일 원주가 가산. 비용 0.3% 는 `cost_adj_excess` 보고 전용.
 - 청산일 행 없음: 구간 마지막 종가로 청산 — 상폐 DELISTED, 아니면 SUSPENDED. **학습 포함**(빼면 낙관 편향). 진입가 없음 MISSING(다음 날 재시도).
 - 잠정(PROVISIONAL) → 마지막 WEEKLY 성공 이후 확정(CONFIRMED) 재채점(유상증자 계수 지연).
+- 판단 단위 격리(`ScoreJob`): 판단 1건의 채점이 실패하면 그 판단만 부분 실패 `SCORE:<adviceId>`(run PARTIAL)로 남기고 다음 판단을 계속한다 — 한 건이 이후 채점·노트 확정·스코어보드를 매일 막지 않게. 한 판단의 후보·콜 채점은 모두 계산한 뒤 한 트랜잭션으로 저장한다(`AdviceScoringService.score`, DB 만): 미채점 탐색이 후보 채점 행의 NOT EXISTS 라 후보만 커밋되고 콜이 실패하면 콜 채점이 다시 시도되지 않던 결함을 막는다. 실패한 판단은 아무 행도 남지 않아 다음 run 이 다시 집고, 저장은 키 기준 upsert 라 멱등이다.
 - 국면: close-to-close, 밴드 = 0.5×σ_1d×√h(직전 60일; h=5 면 σ_5d — 2026-09-13 이전엔 √5 고정이라 진단 h=1·20 밴드가 틀렸다), 밴드 안 NEUTRAL, Brier 는 부호 기준. 섹터: 업종 지수 있으면 종가, 없으면 MV 동일가중, 시장 대비 초과 >0. **SECTOR 콜은 `leading_sectors[].consistent`(advice-v6) 로 나눠 consistent=true/false 적중률을 따로 본다** — v6 효과는 전환일(첫 v6 LIVE, 2026-09-2x) 전후 SECTOR 적중률·LIVE valueAdd 로 재고, 8주 뒤 n≈120(se≈4.5pp) 에서 분할 차이를 읽는다.
 - **아침 점검(advice-v3, h=1 패스만, subject_type `MORNING`)**: predicted=지수별 판정(REINFORCE/HOLD/CAUTION), actual=D+1 시가 갭 `open(D+1)/close(D)−1`, band=임계, actual_dir=|갭|<임계 NEUTRAL 아니면 부호. hit: HOLD 는 |갭|<임계, REINFORCE·CAUTION 은 예상 갭과 부호 일치. 예상 갭이 없던 지수(미국 휴장·β 결손)는 MISSING. 픽 채점은 D+1 시가 진입이라 야간 갭이 픽에는 빠지고 INDEX 콜(close→close)에는 들어간다는 비대칭을 이 행이 설명해 준다(INDEX 를 open(D+1)→close 로 바꾸는 규약 변경은 6개월 뒤 갭 기여도를 본 뒤).
 - **추세 전망(advice-v2, h=20 패스만, `tb_advisor_call_score` subject_type)**: `TREND` predicted=persist 버킷, actual_dir=실현 버킷(확정 라벨이 판단 때 동결한 라벨과 처음 달라진 거래일 오프셋 1~5 → WITHIN_5D, 6~20 → ABOUT_20D, 없음 → BEYOND_20D), hit=일치, **Brier=(confidence−1[hit])² 적중 기준(INDEX 의 부호 기준과 섞지 않는다)**, event_date=전환일. `TREND_INV` predicted=무효화 타입, actual_dir=FIRED|QUIET, hit=전환·발동이 둘 다 없거나 둘 다 있고 ±tolerance 안(조기 신호로 작동), NONE 은 MISSING. 정답은 `TrendSql` 로 결정론이라 LLM 선택과 무관하다. **첫 행은 20영업일 뒤, 4주간 적중률을 판정하지 않는다.** TREND 는 픽 진입·청산과 무관한 서술 검증용이며 교훈 evidence·보정 표·가중치에 쓰지 않는다.

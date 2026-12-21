@@ -73,6 +73,24 @@ class AdvisorGateServiceTest {
   }
 
   @Test
+  @DisplayName("회귀: DAILY 판단이 이미 있어도 품질은 실제 DAILY 수집 결과로 평가한다 — 결손일이면 DEGRADED(H20·H60·H180·ADHOC 가 이 값을 기록한다)")
+  void alreadyDoneStillEvaluatesQuality() {
+    when(adviceWriter.find(today, AdviceKind.DAILY, AdviceVariant.LIVE)).thenReturn(Optional.of(AdviceHeader.builder().adviceId(1L).build()));
+    when(runs.findFirstByJobTypeAndTargetDateAndStatusInOrderByStartedAtDesc(eq(CollectJobType.DAILY), eq(today), any()))
+        .thenReturn(Optional.of(run(List.of(step("PRICE", "OK"), step("VALUATION", "FAILED"), step("DERIVED", "OK")))));
+    AdvisorGateService.Decision degraded = gate.decide(today, LocalTime.of(20, 10));
+    assertThat(degraded.alreadyDone()).isTrue();
+    assertThat(degraded.dataReady()).as("다른 필드 뜻은 그대로").isTrue();
+    assertThat(degraded.pastDeadline()).isFalse();
+    assertThat(degraded.tradingDay()).isTrue();
+    assertThat(degraded.quality()).isEqualTo(DataQuality.DEGRADED);
+
+    when(runs.findFirstByJobTypeAndTargetDateAndStatusInOrderByStartedAtDesc(eq(CollectJobType.DAILY), eq(today), any()))
+        .thenReturn(Optional.of(run(List.of(step("PRICE", "OK"), step("DERIVED", "OK"), step("STATS", "SKIPPED")))));
+    assertThat(gate.decide(today, LocalTime.of(20, 10)).quality()).isEqualTo(DataQuality.OK);
+  }
+
+  @Test
   @DisplayName("오늘 DAILY 가 안 끝났으면 마감 전엔 조용히 대기, 마감 후엔 경보 대상")
   void dailyNotFinished() {
     when(runs.findFirstByJobTypeAndTargetDateAndStatusInOrderByStartedAtDesc(eq(CollectJobType.DAILY), eq(today), any())).thenReturn(Optional.empty());

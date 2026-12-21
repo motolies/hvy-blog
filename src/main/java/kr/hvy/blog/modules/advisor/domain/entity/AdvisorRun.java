@@ -10,7 +10,6 @@ import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
 import java.math.BigDecimal;
-import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.Map;
@@ -134,37 +133,12 @@ public class AdvisorRun {
   }
 
   /**
-   * 종료 상태로 전환한다. 소요 시간을 계산하고 오류 메시지는 컬럼 상한에 맞춰 자른다.
+   * 오류 메시지를 컬럼 상한에 맞춰 자른다 — 종료 조건부 UPDATE(AdvisorRunRepository.finishIfRunning)가 쓴다.
+   * <p>
+   * 상태·메타·사용량 변경은 엔티티 dirty-check 로 하지 않는다(2026-12-21): 전 컬럼 UPDATE 가 그 사이 커밋된 취소(CANCELED)를 읽어 둔 RUNNING 으로
+   * 되돌릴 수 있어, AdvisorRunService 가 컬럼별 조건부 UPDATE(finishIfRunning·updateMetadataIfOpen·recordUsageIfOpen)만 쓴다.
    */
-  public void finish(AdvisorStatus terminalStatus, String errorMessage) {
-    this.status = terminalStatus;
-    this.finishedAt = Instant.now();
-    this.durationMs = Duration.between(startedAt, finishedAt).toMillis();
-    this.errorMessage = StringUtils.abbreviate(errorMessage, ERROR_MESSAGE_LIMIT);
-    this.updated.updated();
-  }
-
-  /**
-   * 부가 정보를 교체한다.
-   */
-  public void updateMetadata(Map<String, Object> metadata) {
-    this.metadataJson = metadata;
-    this.updated.updated();
-  }
-
-  /**
-   * LLM 사용량·모델·프롬프트 버전을 기록한다 (실행 종료 시 1회).
-   */
-  public void recordUsage(String model, String promptVersion, int llmCalls, int promptTokens, int completionTokens,
-      int reasoningTokens, int cachedTokens, BigDecimal costUsd) {
-    this.model = model;
-    this.promptVersion = promptVersion;
-    this.llmCalls = llmCalls;
-    this.promptTokens = promptTokens;
-    this.completionTokens = completionTokens;
-    this.reasoningTokens = reasoningTokens;
-    this.cachedTokens = cachedTokens;
-    this.costUsd = costUsd == null ? BigDecimal.ZERO : costUsd;
-    this.updated.updated();
+  public static String clipErrorMessage(String errorMessage) {
+    return StringUtils.abbreviate(errorMessage, ERROR_MESSAGE_LIMIT);
   }
 }

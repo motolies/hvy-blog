@@ -80,6 +80,22 @@ public class CollectRunService {
   }
 
   /**
+   * 종료 상태와 최종 메타데이터를 한 트랜잭션으로 기록한다. RUNNING 이면 terminalStatus 로 닫고, 이미 종료(관리자 취소 등)면 상태는 두고
+   * 메타데이터만 바꾼다. 상태와 메타를 따로 커밋하면 그 사이에 읽는 쪽(advisor 게이트가 DAILY steps 를 본다)이 메타 없는 SUCCESS 를 보거나,
+   * 메타 저장이 먼저 실패해 상태가 RUNNING 으로 남는다(2026-12 이전 순서). 실패 시 오케스트레이터가 메타 없이 {@link #finish} 로 재시도한다.
+   */
+  @Transactional(propagation = Propagation.REQUIRES_NEW)
+  public void close(Long runId, CollectStatus terminalStatus, String errorMessage, Map<String, Object> metadata) {
+    StockCollectRun run = repository.findById(runId).orElseThrow(() -> notFound(runId));
+    if (run.isRunning()) {
+      run.finish(terminalStatus, errorMessage);
+    } else {
+      log.info("run 이 이미 종료 상태라 메타데이터만 갱신합니다: runId={}, status={}", runId, run.getStatus());
+    }
+    run.updateMetadata(metadata);
+  }
+
+  /**
    * 카운터를 누적한다. 백필 루프가 종목마다 호출하므로 원자적 UPDATE 로 처리한다.
    * <p>{@link CollectExecution#flush()} 가 프록시를 거쳐 직접 부르는 유일한 진입점이다. drain/restore 는 호출자가
    * 트랜잭션 밖에서 책임지고, 여기는 {@code @Modifying} 벌크 UPDATE 에 필요한 트랜잭션 경계만 제공한다.
@@ -127,17 +143,19 @@ public class CollectRunService {
   }
 
   /**
-   * 기동 시 RUNNING run 을 FAILED 로 정리한다 (프로세스 강제 종료 복구). olderThan 이 0 이면 전부 정리한다.
+   * 기동 시 RUNNING run 을 FAILED 로 정리하고 정리한 run 목록을 돌려준다 (프로세스 강제 종료 복구). olderThan 이 0 이면 전부 정리한다.
+   * 목록은 호출자가 잡 유형·기준일을 알림에 싣는 데 쓴다(2026-12 이전엔 건수만 돌려줘 무엇이 끊겼는지 로그로도 알 수 없었다).
    */
   @Transactional(propagation = Propagation.REQUIRES_NEW)
-  public int reconcileStaleRuns(Duration olderThan) {
-    Instant now = Instant.now();
+  public List<StockCollectRun> reconcileStaleRuns(Duration olderThan) {
     String message = olderThan.isZero()
         ? "재기동으로 중단된 실행 (기동 시 RUNNING 전부 정리, 체크포인트로 재개 가능)"
         : "기동 시 stale RUNNING 정리 (" + olderThan + " 초과)";
     // olderThan=0 이면 started_at < now 로 전부 잡힌다 (시계 오차 대비 1초 여유)
-    return repository.reconcileStale(CollectStatus.RUNNING, CollectStatus.FAILED,
-        now.minus(olderThan).plusSeconds(olderThan.isZero() ? 1 : 0), now, message);
+    Instant before = Instant.now().minus(olderThan).plusSeconds(olderThan.isZero() ? 1 : 0);
+    List<StockCollectRun> stale = repository.findAllByStatusAndStartedAtBeforeOrderByRunId(CollectStatus.RUNNING, before);
+    stale.forEach(run -> run.finish(CollectStatus.FAILED, message));
+    return stale;
   }
 
   /**

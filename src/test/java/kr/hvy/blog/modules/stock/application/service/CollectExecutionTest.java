@@ -125,4 +125,17 @@ class CollectExecutionTest {
         .containsEntry("unflushedApiFails", 0L);
     assertThat((String) metadata.get("lastFlushError")).contains("db down");
   }
+
+  @Test
+  @DisplayName("취소 여부 조회가 DB 오류로 실패하면 예외 없이 취소 아님으로 보고, 단계 사이 확인도 단계를 그대로 실행한다")
+  void cancelCheckFailureMeansNotCanceled() {
+    org.mockito.Mockito.when(runService.isCancelRequested(7L)).thenThrow(new DataAccessResourceFailureException("db blip"));
+
+    assertThat(execution.checkCancelNow()).isFalse();
+    AtomicInteger ran = new AtomicInteger();
+    PipelineSteps steps = new PipelineSteps(execution);
+    assertThat(steps.run("INDEX", ran::incrementAndGet)).isTrue();
+    assertThat(ran.get()).isEqualTo(1);
+    assertThat(execution.failureCount()).isZero();
+  }
 }

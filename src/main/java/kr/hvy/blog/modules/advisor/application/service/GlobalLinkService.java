@@ -8,6 +8,7 @@ import java.util.Map;
 import kr.hvy.blog.modules.advisor.application.AdvisorProperties;
 import kr.hvy.blog.modules.advisor.domain.model.GlobalLink;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -18,6 +19,7 @@ import org.springframework.stereotype.Service;
  * 반응하는 세션은 국내 직전 거래일 d_prev 의 마감 뒤에 끝난 것, 즉 현지일 ∈ [d_prev, d−1] 이다(국내 월요일 ↔ 미국 금요일). 그 구간에 미국 세션이
  * 없으면(미국 휴장) 짝을 짓지 않는다 — 이미 다른 국내일에 쓴 미국 수익률을 재사용하지 않기 위해서다. β 는 REGR_SLOPE(kr, us), corr 는 CORR.
  */
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class GlobalLinkService {
@@ -47,11 +49,31 @@ public class GlobalLinkService {
       SELECT REGR_SLOPE(kr_r, us_r) AS beta, CORR(kr_r, us_r) AS corr, COUNT(us_r) AS n FROM pair
       """;
 
+  /**
+   * 심볼별 가장 최근 세션(현지일 &lt; :d)과 "국내 직전 거래일 d_prev 이후 미국 세션들의 누적 수익률". 국내 d 의 갭이 반응하는 미국 세션은 현지일 ∈ [d_prev, d−1]
+   * (LINK_SQL 과 같은 정렬)이라, 국내 연휴로 그 구간에 세션이 여럿이면 마지막 세션 종가 ÷ d_prev 이전 마지막 세션 종가 − 1 로 누적한다. 평소(세션 1개)는
+   * 그 기준 종가가 직전 세션 종가라 1일 수익률과 같은 값이다. 구간에 세션이 없으면(미국 휴장) 가장 최근 세션의 1일 수익률을 그대로 둔다 — 호출부가
+   * 세션 날짜로 "새 정보 없음" 을 판정한다. d_prev 는 국내 캘린더(vw_stock_market_calendar)의 :d 직전 거래일이다.
+   */
   private static final String OVERNIGHT_SQL = """
-      SELECT symbol, trade_date, close_price / NULLIF(LAG(close_price) OVER (PARTITION BY symbol ORDER BY trade_date), 0) - 1 AS r1,
-             ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) AS rn
-      FROM tb_stock_global_market_daily
-      WHERE symbol IN (:symbols) AND trade_date < :d AND trade_date > CAST(:d AS date) - INTERVAL '30 days'
+      WITH prev AS (SELECT MAX(trade_date) AS d_prev FROM vw_stock_market_calendar WHERE trade_date < :d),
+      s AS (
+          SELECT symbol, trade_date, close_price,
+                 LAG(close_price) OVER (PARTITION BY symbol ORDER BY trade_date) AS prev_close,
+                 ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY trade_date DESC) AS rn
+          FROM tb_stock_global_market_daily
+          WHERE symbol IN (:symbols) AND trade_date < :d AND trade_date > CAST(:d AS date) - INTERVAL '30 days'
+      )
+      SELECT x.symbol, x.trade_date,
+             CASE WHEN p.d_prev IS NOT NULL AND x.trade_date >= p.d_prev AND b.close_price IS NOT NULL
+                  THEN x.close_price / NULLIF(b.close_price, 0) - 1
+                  ELSE x.close_price / NULLIF(x.prev_close, 0) - 1 END AS r1,
+             (SELECT COUNT(*) FROM s c WHERE c.symbol = x.symbol AND c.trade_date >= p.d_prev) AS sessions
+      FROM s x
+               CROSS JOIN prev p
+               LEFT JOIN LATERAL (SELECT s2.close_price FROM s s2 WHERE s2.symbol = x.symbol AND s2.trade_date < p.d_prev
+                                  ORDER BY s2.trade_date DESC LIMIT 1) b ON TRUE
+      WHERE x.rn = 1
       """;
 
   /**
@@ -77,7 +99,9 @@ public class GlobalLinkService {
   private final NamedParameterJdbcTemplate jdbc;
   private final AdvisorProperties properties;
 
-  /** 밤사이 미국 세션 1건 */
+  /**
+   * 밤사이 미국 마감. date 는 가장 최근 세션의 현지일, r1 은 국내 직전 거래일 이후 세션들의 누적 수익률(평소엔 그 세션의 1일 수익률과 같다).
+   */
   public record Overnight(String symbol, LocalDate date, Double r1) {
   }
 
@@ -122,7 +146,8 @@ public class GlobalLinkService {
   }
 
   /**
-   * 심볼별 가장 최근 미국 세션(현지일 < before)의 날짜와 1일 수익률 — 아침 점검의 "밤사이 마감".
+   * 심볼별 가장 최근 미국 세션(현지일 &lt; before)의 날짜와 국내 직전 거래일 이후 누적 수익률 — 아침 점검·재판정의 "밤사이 마감"(예상 갭 = β × r1).
+   * 국내 연휴 뒤 첫 거래일(예: 2027-01-04)에는 연휴 동안의 미국 세션이 모두 반영된다. β 추정(LINK_SQL)의 과거 쌍 정의는 바꾸지 않는다.
    */
   public Map<String, Overnight> overnight(List<String> symbols, LocalDate before) {
     Map<String, Overnight> map = new LinkedHashMap<>();
@@ -130,9 +155,13 @@ public class GlobalLinkService {
       return map;
     }
     jdbc.query(OVERNIGHT_SQL, Map.of("symbols", symbols, "d", before), rs -> {
-      if (rs.getInt("rn") == 1) {
-        map.put(rs.getString("symbol"), new Overnight(rs.getString("symbol"), rs.getObject("trade_date", LocalDate.class), d(rs.getObject("r1"))));
+      String symbol = rs.getString("symbol");
+      LocalDate date = rs.getObject("trade_date", LocalDate.class);
+      int sessions = rs.getInt("sessions");
+      if (sessions > 1) {
+        log.info("밤사이 미국 누적 수익률: symbol={}, sessions={} (국내 직전 거래일 이후), 마지막 세션={}", symbol, sessions, date);
       }
+      map.put(symbol, new Overnight(symbol, date, d(rs.getObject("r1"))));
     });
     return map;
   }

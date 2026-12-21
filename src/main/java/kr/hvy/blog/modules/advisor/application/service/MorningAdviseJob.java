@@ -39,6 +39,8 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * 아침 재판정 (MORNING_ADVISE, 평일 07:40 KST — 07:30 MORNING_CHECK 뒤, 08:50 발행 마감).
@@ -73,6 +75,8 @@ public class MorningAdviseJob implements AdvisorJob {
   private final AdvisorNotifier notifier;
   private final MorningAdviceGuard guard;
   private final Clock clock;
+  /** SAVE 단계(MORNING 헤더·후보·픽·입력 스냅샷)를 한 트랜잭션으로 묶는다 */
+  private final TransactionTemplate transactionTemplate;
 
   /**
    * 밤사이 블록: 프롬프트 overnight(json)와 사후 분석용 트리거(triggers). usDate 는 반영한 미국 세션 현지일(없으면 null).
@@ -86,7 +90,7 @@ public class MorningAdviseJob implements AdvisorJob {
    */
   public MorningAdviseJob(AdvisorProperties properties, MarketCalendarService calendar, AdviceWriter adviceWriter, PromptInputWriter promptInputs,
       MorningCheckWriter morningChecks, GlobalLinkService links, PromptResources prompts, @Qualifier(MarketJudgeClient.JUDGE_BEAN) MarketJudgeClient judge,
-      AdvisorNotifier notifier, ObjectProvider<Clock> clockProvider) {
+      AdvisorNotifier notifier, ObjectProvider<Clock> clockProvider, PlatformTransactionManager transactionManager) {
     this.properties = properties;
     this.calendar = calendar;
     this.adviceWriter = adviceWriter;
@@ -98,6 +102,7 @@ public class MorningAdviseJob implements AdvisorJob {
     this.notifier = notifier;
     this.guard = new MorningAdviceGuard(properties);
     this.clock = clockProvider.getIfAvailable(Clock::systemUTC);
+    this.transactionTemplate = new TransactionTemplate(transactionManager);
   }
 
   @Override
@@ -198,13 +203,14 @@ public class MorningAdviseJob implements AdvisorJob {
         .parentAdviceId(evening.adviceId()).diffJson(diff)
         .build();
     final long[] adviceId = new long[1];
-    steps.runOrThrow("SAVE", () -> {
+    // 한 트랜잭션(DB 쓰기만): 중간 실패 시 헤더만 남아 재실행이 "이미 아침 재판정이 있습니다" 로 막히지 않게 — writer 는 전부 REQUIRED 라 합류한다
+    steps.runOrThrow("SAVE", () -> transactionTemplate.executeWithoutResult(tx -> {
       adviceId[0] = adviceWriter.insertHeader(header);
       adviceWriter.insertCandidates(adviceId[0], candidates);
       adviceWriter.insertPicks(adviceId[0], guarded.picks());
       promptInputs.upsert(new PromptInputRow(execution.runId(), AdviceVariant.LIVE, PromptResources.MORNING_VERSION, prompts.morningSha256(), payload,
           AdvisorJson.write(jr.options()), jr.rawText()));
-    });
+    }));
     execution.putMetadata("adviceId", adviceId[0]);
     execution.putMetadata("picks", guarded.picks().size());
     execution.putMetadata("keep", guarded.kept().size());
@@ -222,7 +228,8 @@ public class MorningAdviseJob implements AdvisorJob {
       if (notifier.publish(message)) {
         adviceWriter.markPublished(adviceId[0], Instant.now());
       } else {
-        execution.warn("아침 재판정 Slack 발행 실패 — 판단은 저장됨 (advice=" + adviceId[0] + ")");
+        // 발행 실패는 PARTIAL 로 닫아 #hvy-notify 로 올린다
+        execution.markPartial("아침 재판정 Slack 발행 실패 — 판단은 저장됨 (advice=" + adviceId[0] + ")");
       }
     });
   }

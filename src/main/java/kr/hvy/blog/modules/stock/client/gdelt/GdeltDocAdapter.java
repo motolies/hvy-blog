@@ -26,11 +26,14 @@ import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpStatusCodeException;
+import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
+import tools.jackson.core.JacksonException;
 
 /**
  * GDELT DOC 2.0 API 어댑터. 호출 사이 최소 간격(기본 6초)을 강제하고 429 는 백오프 뒤 재시도한다 — 2026-09-20 실측에서 연속 호출은 즉시
- * "limit requests to one every 5 seconds" 429 를 받았다. 쿼리는 미리 퍼센트 인코딩해 {@link URI} 로 넘긴다(RestClient 가 다시 인코딩하지 않게).
+ * "limit requests to one every 5 seconds" 429 를 받았다. 200 인데 JSON 이 아닌 본문·응답 타임아웃은 1회만 다시 시도한다(2026-12).
+ * 쿼리는 미리 퍼센트 인코딩해 {@link URI} 로 넘긴다(RestClient 가 다시 인코딩하지 않게).
  * 한 스레드(스케줄러)만 부르므로 스로틀은 단순 모니터로 충분하다.
  */
 @Slf4j
@@ -56,16 +59,32 @@ public class GdeltDocAdapter implements EventFeedPort {
     Instant end = to.atTime(LocalTime.of(23, 59, 59)).atOffset(ZoneOffset.UTC).toInstant();
     String url = properties.getBaseUrl() + "?query=" + encode(theme.query()) + "&mode=" + mode.getGdeltMode() + "&format=json"
         + "&startdatetime=" + STAMP.format(start) + "&enddatetime=" + STAMP.format(end);
-    String body = call(url);
-    return new SourceFetch<>(toPoints(KisJson.read(body, GdeltTimelineResponse.class)), 1);
+    return new SourceFetch<>(toPoints(fetchJson(url, GdeltTimelineResponse.class)), 1);
   }
 
   @Override
   public SourceFetch<FeedArticle> fetchArticles(EventTheme theme, Instant from, Instant until, int maxRecords) {
     String url = properties.getBaseUrl() + "?query=" + encode(theme.query()) + "&mode=artlist&format=json&sort=datedesc"
         + "&maxrecords=" + Math.max(1, maxRecords) + "&startdatetime=" + STAMP.format(from) + "&enddatetime=" + STAMP.format(until);
-    String body = call(url);
-    return new SourceFetch<>(toArticles(KisJson.read(body, GdeltArticleListResponse.class)), 1);
+    return new SourceFetch<>(toArticles(fetchJson(url, GdeltArticleListResponse.class)), 1);
+  }
+
+  /**
+   * 호출 + JSON 파싱. 서버가 200 에 JSON 이 아닌 본문(과부하 안내 문구 등)을 주거나 응답 타임아웃·I/O 오류가 나면 한 번만 다시 시도한다
+   * (스로틀 간격은 그대로 지킨다). 다시 실패하면 그 예외를 던져 잡이 테마 단위로 격리한다.
+   */
+  private <T> T fetchJson(String url, Class<T> type) {
+    for (int attempt = 1; ; attempt++) {
+      try {
+        String body = call(url);
+        return KisJson.read(body, type);
+      } catch (ResourceAccessException | JacksonException e) {
+        if (attempt >= 2) {
+          throw e;
+        }
+        log.warn("GDELT 일시 오류(비-JSON 응답 또는 타임아웃) — 1회 재시도: {}", e.toString());
+      }
+    }
   }
 
   /**

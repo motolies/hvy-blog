@@ -197,6 +197,12 @@ public class IntradayCheckJob implements AdvisorJob {
     Instant now = clock.instant();
     boolean offHours = isOffHours(now);
     double zThreshold = properties.getNote().getZThreshold();
+    // 10:00 개장일은 12:00 까지 2시간이라 σ 를 √(2/6.5) 로 줄인다 — 고정 3시간이면 σ 가 √1.5 배 커서 z 가 약 0.82배로 과소
+    LocalTime marketOpen = marketOpen(today);
+    double openScale = PickDeviation.openScale(marketOpen);
+    if (!PickDeviation.REGULAR_OPEN.equals(marketOpen)) {
+      execution.putMetadata("marketOpen", marketOpen.toString());
+    }
 
     // ① 지수 (격리): 시장 지수 2개 + 픽 벤치 지수. 코드별 실패는 삼키고 기록한다
     Map<String, IndexQuote> quotes = new LinkedHashMap<>();
@@ -238,7 +244,7 @@ public class IntradayCheckJob implements AdvisorJob {
     List<PickObs> observations = new ArrayList<>();
     steps.runOrThrow("PICKS", () -> {
       for (PickRow pick : picks) {
-        observations.add(observe(pick, candidates.get(pick.ticker()), quotes, context, execution, zThreshold));
+        observations.add(observe(pick, candidates.get(pick.ticker()), quotes, context, execution, zThreshold, openScale));
       }
     });
     List<Map<String, Object>> pickJson = observations.stream().map(IntradayCheckJob::pickJson).toList();
@@ -301,7 +307,8 @@ public class IntradayCheckJob implements AdvisorJob {
           .verdict(verdict).comment(comment).runId(execution.runId()).adviceId(advice.adviceId())
           .pickLines(pickLines(observations, reflections)).offHours(offHours).build();
       if (!notifier.publish(message)) {
-        execution.warn("장중 점검 Slack 발행 실패 (check=" + checkId[0] + ")");
+        // 발행 실패는 PARTIAL 로 닫아 #hvy-notify 로 올린다
+        execution.markPartial("장중 점검 Slack 발행 실패 (check=" + checkId[0] + ")");
       }
     });
   }
@@ -309,9 +316,11 @@ public class IntradayCheckJob implements AdvisorJob {
   /**
    * 픽 1개 관측: KIS 현재가 스냅샷 → sinceOpen·gap → 벤치 지수 대비 초과(시가 기준, 없으면 전일 종가 기준 폴백) → z·zMove(후보 vol20) → 분류.
    * 조회 예외는 부분 실패로 기록하고 error 만 남긴다. 현재가가 비어 있으면(빈 응답) 노트 없이 기록만 한다.
+   *
+   * @param openScale 그날 개장 시각의 σ 시간 스케일({@link PickDeviation#openScale})
    */
   PickObs observe(PickRow pick, CandidateRow candidate, Map<String, IndexQuote> quotes, KisCallContext context, AdvisorExecution execution,
-      double zThreshold) {
+      double zThreshold, double openScale) {
     String benchCode = benchCode(candidate);
     IndexQuote bench = quotes.get(benchCode);
     try {
@@ -326,9 +335,9 @@ public class IntradayCheckJob implements AdvisorJob {
       Double benchSinceOpen = bench == null ? null : bench.sinceOpen();
       PickDeviation.Excess excess = PickDeviation.excess(sinceOpen, benchSinceOpen, rate, benchRate);
       Double vol20 = feature(candidate, CandidateScreeningService.FEATURE_VOL20D);
-      Double z = PickDeviation.z(excess, vol20);
+      Double z = PickDeviation.z(excess, vol20, openScale);
       Double move = PickObs.move(excess, sinceOpen, rate);
-      Double zMove = excess == null ? null : PickDeviation.zOf(move, excess.basis(), vol20);
+      Double zMove = excess == null ? null : PickDeviation.zOf(move, excess.basis(), vol20, openScale);
       // 매수 전용 봇은 지수 대비로 판정한다(2026-10-16) — 노트와 같은 초과(OPEN 우선, PREV_CLOSE 폴백). 지수와 비교할 수 없으면 null(분모 제외), 절대 등락으로 폴백하지 않는다
       Boolean agree = excess == null ? null : pick.direction() == PickDirection.LONG ? excess.value() > 0 : excess.value() <= 0;
       PickNoteClass cls = price == null ? null
@@ -546,6 +555,18 @@ public class IntradayCheckJob implements AdvisorJob {
     Set<String> bases = new LinkedHashSet<>();
     observations.stream().filter(o -> o.excess() != null).forEach(o -> bases.add(o.excess().basis()));
     return bases.isEmpty() ? null : bases.size() == 1 ? bases.iterator().next() : EXCESS_BASIS_MIXED;
+  }
+
+  /**
+   * 그날 개장 시각(KST): 연중 첫 거래일이거나 advisor.intraday.late-open-dates 에 있으면 10:00, 아니면 09:00. 픽 z 의 σ 시간 스케일에 쓴다.
+   * 연중 첫 거래일은 "직전 거래일이 전년도" 로 판정한다(달력은 읽기만 — 휴장일 테이블 결측이면 평일을 개장으로 보는 MarketCalendarService 규칙 그대로).
+   */
+  LocalTime marketOpen(LocalDate today) {
+    if (properties.getIntraday().getLateOpenDates().contains(today)) {
+      return PickDeviation.LATE_OPEN;
+    }
+    LocalDate previous = calendar.lastTradingDayOnOrBefore(today.minusDays(1));
+    return previous != null && previous.getYear() < today.getYear() ? PickDeviation.LATE_OPEN : PickDeviation.REGULAR_OPEN;
   }
 
   /**

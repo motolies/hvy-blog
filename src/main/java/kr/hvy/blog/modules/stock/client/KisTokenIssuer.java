@@ -1,5 +1,6 @@
 package kr.hvy.blog.modules.stock.client;
 
+import com.fasterxml.jackson.annotation.JsonProperty;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Map;
@@ -92,7 +93,8 @@ public class KisTokenIssuer {
   }
 
   /**
-   * 토큰 엔드포인트를 1회 호출한다. 비-2xx 나 access_token 누락은 즉시 실패로 본다(재시도는 상위 정책).
+   * 토큰 엔드포인트를 1회 호출한다. 비-2xx 나 access_token 누락은 즉시 실패로 본다(재시도는 상위 정책 — {@link KisTokenManager} 가 실패 뒤 일정 시간 재발급을 억제한다).
+   * 실패는 HTTP 상태·error_code·본문을 실은 {@link KisTokenException} 으로 던진다(실패 본문에는 토큰이 없다).
    */
   private KisTokenResponse requestToken() {
     Map<String, String> body = Map.of(
@@ -106,16 +108,29 @@ public class KisTokenIssuer {
         .body(body)
         .exchange((request, response) -> {
           String responseBody = new String(response.getBody().readAllBytes(), StandardCharsets.UTF_8);
+          int status = response.getStatusCode().value();
           if (!response.getStatusCode().is2xxSuccessful()) {
-            throw new IllegalStateException(String.format("KIS 토큰 발급 실패: status=%s body=%s",
-                response.getStatusCode(), StringUtils.abbreviate(responseBody, 500)));
+            throw new KisTokenException(status, errorCode(responseBody), responseBody, String.format("KIS 토큰 발급 실패: status=%s body=%s",
+                response.getStatusCode(), StringUtils.abbreviate(responseBody, 500)), null);
           }
           KisTokenResponse parsed = KisJson.read(responseBody, KisTokenResponse.class);
           if (StringUtils.isBlank(parsed.accessToken())) {
-            throw new IllegalStateException("KIS 토큰 발급 응답에 access_token 이 없습니다: "
-                + StringUtils.abbreviate(responseBody, 500));
+            throw new KisTokenException(status, errorCode(responseBody), responseBody, "KIS 토큰 발급 응답에 access_token 이 없습니다: "
+                + StringUtils.abbreviate(responseBody, 500), null);
           }
           return parsed;
         });
+  }
+
+  /**
+   * 토큰 오류 응답의 error_code 를 꺼낸다(예: {"error_code":"EGW00133","error_description":"…1분당 1회"}). JSON 이 아니거나 없으면 null.
+   */
+  static String errorCode(String responseBody) {
+    TokenError error = KisJson.tryRead(responseBody, TokenError.class);
+    return error == null ? null : StringUtils.trimToNull(error.errorCode());
+  }
+
+  /** 토큰 엔드포인트 오류 응답 */
+  record TokenError(@JsonProperty("error_code") String errorCode, @JsonProperty("error_description") String errorDescription) {
   }
 }

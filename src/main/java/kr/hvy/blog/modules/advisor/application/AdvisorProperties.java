@@ -3,6 +3,7 @@ package kr.hvy.blog.modules.advisor.application;
 import jakarta.annotation.PostConstruct;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.time.LocalDate;
 import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -111,6 +112,7 @@ public class AdvisorProperties {
   private Cost cost = new Cost();
   private Claude claude = new Claude();
   private Note note = new Note();
+  private Intraday intraday = new Intraday();
   private Regime regime = new Regime();
   private Theme theme = new Theme();
   private H20 h20 = new H20();
@@ -735,7 +737,9 @@ public class AdvisorProperties {
 
   /**
    * Claude(1순위 공급자) 설정 — {@code advisor.claude.*} (2026-11-11). 호출은 Claude 를 먼저 쓰고, 소진·장애·거부일 때 OpenAI({@link Model})로 폴백한다.
-   * 모델 ID 는 yml 에서만 온다. max-tokens 는 thinking 토큰을 포함하며 비스트리밍 호출이라 16000 이하로 둔다.
+   * 모델 ID 는 yml 에서만 온다. max-tokens 는 thinking 토큰을 포함한다. 호출은 비스트리밍이지만 SDK(anthropic-java 3.8)는 클라이언트 기본 timeout 이
+   * 실려 있으면 max_tokens 로 요청을 거부하지 않는다 — 실제 상한은 응답 타임아웃({@code timeout-seconds}·{@code chat-timeout-seconds})이고,
+   * 운영 yml 은 절단 여유분으로 50000 을 쓴다(아래 필드 기본값은 yml 이 없을 때의 값).
    * effort 는 {@code output_config.effort}(low/medium/high/xhigh/max) — Opus 5.5 는 서버 기본이 medium 이라 역할별로 명시한다. 공백이면 미전송.
    */
   @Data
@@ -827,7 +831,7 @@ public class AdvisorProperties {
     /** false 면 회고 LLM 호출(REFLECT)을 건너뛴다. 정량·분류 노트는 그대로 저장된다(무료·결정론) */
     private boolean enabled = true;
 
-    /** 분류 임계 |z|. z = 지수 대비 초과 / (vol20d × √(3/6.5), 후보 feature_json 키) — 미만이면 FLAT 로 회고를 생략한다 */
+    /** 분류 임계 |z|. z = 지수 대비 초과 / (vol20d × √(경과/6.5), 경과 = 개장→12:00 — 10:00 개장일은 2시간, vol20d 는 후보 feature_json 키) — 미만이면 FLAT 로 회고를 생략한다 */
     private double zThreshold = 1.0;
 
     /** 회고 호출 1건에 넣는 픽 상한 (|z| 큰 순) */
@@ -847,6 +851,17 @@ public class AdvisorProperties {
      * 사후 재실행(?baseDate=)에서 미래 확정이 새어 들지 않게 하는 상한으로, advisor.news.cutoff 와 같은 뜻이다(bitemporal)
      */
     private LocalTime cutoff = LocalTime.of(20, 0);
+  }
+
+  /**
+   * 12:00 장중 점검(INTRADAY) 설정(2026-12-21). 픽 z 의 σ 는 개장부터 12:00 까지 경과 시간으로 줄이므로 개장 시각이 늦은 날을 알아야 한다.
+   * 연중 첫 거래일(10:00 개장)은 거래 달력으로 판정하고, 그 밖의 지연 개장일(수능일 등 — 매년 거래소 공지)은 여기에 적는다.
+   */
+  @Data
+  public static class Intraday {
+
+    /** 10:00 개장일(연중 첫 거래일 외 — 수능일 등). 비면 연중 첫 거래일만 10:00 으로 본다 */
+    private List<LocalDate> lateOpenDates = new ArrayList<>();
   }
 
   /**

@@ -326,6 +326,34 @@ class AdvisorScreeningPgTest {
   }
 
   @Test
+  @DisplayName("IC 증분 중 앞 청크가 실패하면 뒤 청크는 계산하지 않는다 — 다음 증분이 실패 구간부터 다시 계산해 영구 공백이 남지 않는다")
+  void incrementalResumesFromFailedChunk() {
+    properties.getIc().setIncrementalMaxDays(400);
+    icService.computeAndStore(DATES.getFirst(), DATES.getFirst(), 5); // 08-03 까지 계산된 상태 → 증분은 08-04 부터 [08-04~09-03], [09-04] 두 청크
+    List<String> chunkNames = new ArrayList<>();
+    SignalIcService.IncrementalResult failed = icService.computeIncremental(5, (name, body) -> {
+      chunkNames.add(name);
+      if (name.equals("IC:2026-08")) {
+        return false; // AdvisorSteps::run 이 예외를 격리했을 때와 같다
+      }
+      body.run();
+      return true;
+    }).orElseThrow();
+
+    assertThat(chunkNames).as("실패 청크 뒤(IC:2026-09)는 돌지 않는다").containsExactly("IC:2026-08");
+    assertThat(failed.incomplete()).isTrue();
+    assertThat(failed.failedFrom()).isEqualTo(DATES.get(1));
+    assertThat(jdbc.queryForObject("SELECT MAX(trade_date) FROM tb_advisor_signal_ic_daily WHERE horizon_days = 5", LocalDate.class))
+        .as("뒤 청크가 저장되지 않아 증분 시작점이 실패 구간 앞에 머문다").isEqualTo(DATES.getFirst());
+
+    SignalIcService.IncrementalResult retried = icService.computeIncremental(5, runAll()).orElseThrow();
+    assertThat(retried.from()).as("다음 증분은 실패 구간부터").isEqualTo(DATES.get(1));
+    assertThat(retried.incomplete()).isFalse();
+    assertThat(jdbc.queryForObject("SELECT COUNT(DISTINCT trade_date) FROM tb_advisor_signal_ic_daily WHERE horizon_days = 5", Integer.class))
+        .as("DATES[0..24] 전부 — 공백 없음").isEqualTo(25);
+  }
+
+  @Test
   @DisplayName("M5 룩어헤드: 호라이즌 h 의 IC 는 d+h 영업일이 캘린더에 있는 d 만 계산한다 — 30영업일이면 h=20 은 앞 10일, h=60 은 0일")
   void horizonIcRequiresExitClose() {
     List<SignalIcRow> h20 = icService.compute(DATES.getFirst(), BASE, 20);

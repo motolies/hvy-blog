@@ -379,6 +379,56 @@ class IntradayCheckJobTest {
     assertThat(pickText).contains("코스피종목 전일대비 -3.0%").contains("코스닥종목 시가대비 +5.0%");
   }
 
+  @Test
+  @DisplayName("발행 실패면 점검·노트는 저장된 채 run 이 PARTIAL(→ #hvy-notify) — 그 전에는 warn 만 남고 SUCCESS 였다")
+  void publishFailureMarksPartial() {
+    AdviceHeader advice = AdviceHeader.builder().adviceId(1L).baseDate(today.minusDays(1)).kospiDir(DirectionCall.DOWN).kosdaqDir(DirectionCall.DOWN).build();
+    when(adviceWriter.findLatest(AdviceKind.DAILY, AdviceVariant.LIVE, today.minusDays(1))).thenReturn(Optional.of(advice));
+    when(adviceWriter.picks(1L)).thenReturn(List.of(PickRow.builder().ticker("A").pickRank(1).direction(PickDirection.LONG).conviction(0.7).build()));
+    when(adviceWriter.candidates(1L)).thenReturn(List.of());
+    when(marketData.fetchIndexPrice(any(), any())).thenReturn(index("1", "1.0", "1"));
+    when(marketData.fetchPrice(any(), any())).thenReturn(price("1", "-1.0", "1", "1"));
+    when(notifier.publish(any())).thenReturn(false);
+
+    AdvisorExecution execution = execution();
+    job.execute(execution);
+
+    verify(checkWriter).insert(any());
+    assertThat(execution.decideStatus()).isEqualTo(AdvisorStatus.PARTIAL);
+    assertThat(execution.warnings()).anyMatch(w -> w.contains("장중 점검 Slack 발행 실패 (check=5)"));
+    assertThat(stepStatus(execution, "PUBLISH")).isEqualTo("OK");
+  }
+
+  @Test
+  @DisplayName("10:00 개장일(연중 첫 거래일·late-open-dates)은 σ 를 개장→12:00 2시간으로 줄여 같은 초과의 z 가 √1.5 배 — 평소(09:00)는 그대로")
+  void lateOpenScalesSigmaByElapsedHours() {
+    stubAdvice842();
+    properties.getNote().setEnabled(false);
+    @SuppressWarnings("unchecked")
+    ArgumentCaptor<List<PickNoteRow>> captor = ArgumentCaptor.forClass(List.class);
+
+    AdvisorExecution regular = execution();
+    job.execute(regular);
+    assertThat(regular.metadata("marketOpen")).as("정규 개장일은 메타 없음").isNull();
+
+    properties.getIntraday().setLateOpenDates(List.of(today));
+    AdvisorExecution suneung = execution();
+    job.execute(suneung);
+    assertThat(suneung.metadata("marketOpen")).isEqualTo("10:00");
+
+    properties.getIntraday().setLateOpenDates(List.of());
+    when(calendar.lastTradingDayOnOrBefore(today.minusDays(1))).thenReturn(LocalDate.of(2025, 12, 30));
+    AdvisorExecution firstOfYear = execution();
+    job.execute(firstOfYear);
+    assertThat(firstOfYear.metadata("marketOpen")).as("직전 거래일이 전년도 → 연중 첫 거래일").isEqualTo("10:00");
+
+    verify(notes, org.mockito.Mockito.times(3)).insertAll(captor.capture());
+    List<Double> samsungZ = captor.getAllValues().stream()
+        .map(rows -> rows.stream().filter(r -> r.ticker().equals("005930")).findFirst().orElseThrow().zScore()).toList();
+    assertThat(samsungZ.get(1) / samsungZ.get(0)).isCloseTo(Math.sqrt(1.5), org.assertj.core.data.Offset.offset(1e-9));
+    assertThat(samsungZ.get(2)).isCloseTo(samsungZ.get(1), org.assertj.core.data.Offset.offset(1e-12));
+  }
+
   /**
    * 842 판단: 픽 4개(005930 LONG, 000660 LONG, 035420 AVOID, 999999 LONG=조회 실패), 후보 3개(vol20·섹터·secRs), 지수 2개(시가 있음).
    * 숫자는 005930 → ON_TRACK(z≈1.6, secRs 하나 음수 → secCons 0), 000660 → IDIOSYNCRATIC(z≈−2.5, secRs 전부 양수 → secCons 1), 035420 → FLAT(|z|≈0.5, secRs 없음) 이 되게 골랐다.

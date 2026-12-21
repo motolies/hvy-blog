@@ -172,16 +172,28 @@ public class SignalIcService {
 
   /**
    * 증분 계산 결과 (호라이즌 1개). gapFrom 이 있으면 [gapFrom, from) 은 상한(ic.incremental-max-days) 때문에 계산하지 않은 공백이다.
+   * failedFrom 이 있으면 그 청크가 실패해 [failedFrom, to] 는 계산하지 않았다 — 저장된 마지막 기준일 다음 날부터 다음 증분이 다시 계산한다.
    */
-  public record IncrementalResult(LocalDate from, LocalDate to, LocalDate gapFrom, int rows, int chunks, int horizonDays) {
+  public record IncrementalResult(LocalDate from, LocalDate to, LocalDate gapFrom, int rows, int chunks, int horizonDays, LocalDate failedFrom) {
+
+    /** 청크 실패가 없던 결과 (기존 6인자 생성 호환) */
+    public IncrementalResult(LocalDate from, LocalDate to, LocalDate gapFrom, int rows, int chunks, int horizonDays) {
+      this(from, to, gapFrom, rows, chunks, horizonDays, null);
+    }
 
     public boolean truncated() {
       return gapFrom != null;
     }
 
+    /** 청크 실패로 끝까지 계산하지 못했는지 */
+    public boolean incomplete() {
+      return failedFrom != null;
+    }
+
     /**
      * 잡 메타·경고에 남긴다. DAILY 결정 호라이즌은 기존 키(icRange·icRows·icChunks·icGapFrom) 그대로, 다른 호라이즌은 "@h" 접미 키로 남긴다.
-     * 공백이 있으면 IC_BACKFILL 보충 명령을 경고로 적는다(run 상태는 바꾸지 않는다).
+     * 공백이 있으면 IC_BACKFILL 보충 명령을 경고로 적는다(run 상태는 바꾸지 않는다). 청크 실패는 그 청크 단계가 이미 FAILED(→ PARTIAL)이고,
+     * 여기서는 뒤 구간을 건너뛰었다는 사실과 다음 증분이 재시도한다는 것만 남긴다.
      */
     public void record(AdvisorExecution execution) {
       boolean decision = horizonDays == execution.properties().getHorizonDays();
@@ -195,6 +207,22 @@ public class SignalIcService {
             + execution.properties().getIc().getIncrementalMaxDays() + "일) — POST /api/advisor/admin/jobs/IC_BACKFILL?baseDate=" + gapFrom
             + (decision ? "" : "&horizon=" + horizonDays) + " 로 채우세요");
       }
+      if (incomplete()) {
+        execution.putMetadata("icFailedFrom" + suffix, failedFrom.toString());
+        execution.warn("IC 청크 실패" + (decision ? "" : "(h=" + horizonDays + ")") + " — " + failedFrom + "~" + to + " 미계산, 다음 증분이 " + failedFrom
+            + " 부터 다시 계산합니다");
+      }
+    }
+  }
+
+  /**
+   * 월 청크 계산 결과. failedFrom 은 실패한 청크의 시작일(그 청크와 뒤 청크는 실행하지 않았다), 전부 성공이면 null.
+   */
+  public record ChunkedResult(int rows, int chunks, LocalDate failedFrom) {
+
+    /** 청크 실패로 중단됐는지 */
+    public boolean failed() {
+      return failedFrom != null;
     }
   }
 
@@ -230,26 +258,34 @@ public class SignalIcService {
   /**
    * DAILY 결정 호라이즌으로 {@link #computeChunked(int, LocalDate, LocalDate, ChunkRunner)}.
    */
-  public int[] computeChunked(LocalDate from, LocalDate to, ChunkRunner runner) {
+  public ChunkedResult computeChunked(LocalDate from, LocalDate to, ChunkRunner runner) {
     return computeChunked(properties.getHorizonDays(), from, to, runner);
   }
 
   /**
    * 호라이즌 h 의 [from, to] 를 월 청크로 계산·저장한다. 청크마다 저장되므로 중간에 끊겨도 앞 청크는 남고, 진행이 run 메타에 보인다.
    * 청크 실패의 격리 여부는 runner(AdvisorSteps::run 이면 격리) 가 정한다.
+   * <p>
+   * 격리된 청크 실패(runner 가 false)가 나면 <b>그 지점에서 멈추고 뒤 청크는 실행하지 않는다</b>. 증분은 저장된 마지막 기준일 다음 날에서 시작하므로
+   * 뒤 청크를 계속 돌리면 실패 구간이 그 뒤 저장분에 가려 영구 공백이 된다 — 멈추면 다음 증분이 실패 구간부터 다시 계산한다.
    *
-   * @return {계산 행 수, 청크 수}
+   * @return 계산 행 수·실행한 청크 수(실패 청크 포함)·실패 청크 시작일
    */
-  public int[] computeChunked(int horizonDays, LocalDate from, LocalDate to, ChunkRunner runner) {
+  public ChunkedResult computeChunked(int horizonDays, LocalDate from, LocalDate to, ChunkRunner runner) {
     int rows = 0;
     int chunks = 0;
     for (LocalDate[] chunk : monthlyChunks(from, to)) {
       final int[] chunkRows = {0};
-      runner.run(chunkLabel(chunk[0], horizonDays, properties.getHorizonDays()), () -> chunkRows[0] = computeAndStore(chunk[0], chunk[1], horizonDays));
-      rows += chunkRows[0];
+      boolean ok = runner.run(chunkLabel(chunk[0], horizonDays, properties.getHorizonDays()),
+          () -> chunkRows[0] = computeAndStore(chunk[0], chunk[1], horizonDays));
       chunks++;
+      if (!ok) {
+        log.warn("IC 청크 실패로 중단(h={}): {}~{} 미계산 — 다음 증분이 {} 부터 다시 계산합니다", horizonDays, chunk[0], to, chunk[0]);
+        return new ChunkedResult(rows, chunks, chunk[0]);
+      }
+      rows += chunkRows[0];
     }
-    return new int[] {rows, chunks};
+    return new ChunkedResult(rows, chunks, null);
   }
 
   /**
@@ -302,8 +338,8 @@ public class SignalIcService {
       log.warn("IC 증분 공백(h={})이 상한 {}일을 넘어 {}~{} 는 계산하지 않습니다 — POST /api/advisor/admin/jobs/IC_BACKFILL?baseDate={}&horizon={} 로 채우세요",
           horizonDays, maxDays, gapFrom, capStart.minusDays(1), gapFrom, horizonDays);
     }
-    int[] result = computeChunked(horizonDays, start, end, runner);
-    return Optional.of(new IncrementalResult(start, end, gapFrom, result[0], result[1], horizonDays));
+    ChunkedResult result = computeChunked(horizonDays, start, end, runner);
+    return Optional.of(new IncrementalResult(start, end, gapFrom, result.rows(), result.chunks(), horizonDays, result.failedFrom()));
   }
 
   /**

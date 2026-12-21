@@ -59,6 +59,7 @@ class LongTermAdviseJobTest {
   private final AdviceWriter adviceWriter = mock(AdviceWriter.class);
   private final PromptInputWriter promptInputs = mock(PromptInputWriter.class);
   private final AdvisorNotifier notifier = mock(AdvisorNotifier.class);
+  private final RecordingTransactionManager tx = new RecordingTransactionManager();
   private final LocalDate base = LocalDate.of(2026, 10, 2);
   private final AtomicInteger llmCalls = new AtomicInteger();
   /** 규칙 픽은 T09,T08,T07 — LLM 은 순서를 뒤집고 규칙 밖 T00 을 넣고 T08 을 뺐다 */
@@ -83,7 +84,7 @@ class LongTermAdviseJobTest {
           ChatResponseMetadata.builder().id("resp").model("judge-x").usage(new DefaultUsage(3000, 800)).build());
     };
     job = new LongTermAdviseJob(properties, gate, marketFeatures, screening, new PromptResources(),
-        new MarketJudgeClient(ChatClient.create(stub), "judge-x"), adviceWriter, promptInputs, notifier);
+        new MarketJudgeClient(ChatClient.create(stub), "judge-x"), adviceWriter, promptInputs, notifier, tx);
     when(gate.decide(any(), any())).thenReturn(new AdvisorGateService.Decision(true, true, true, false, DataQuality.OK, "이미 판단이 있습니다"));
     MarketFeatures m = AdvicePromptBuilderTest.market();
     MarketRegime regime = new MarketRegime("0001", base, MarketTrendCode.BEAR, -3, VolRegimeCode.HIGH, 0.9, 0.02, 1200,
@@ -197,6 +198,24 @@ class LongTermAdviseJobTest {
     assertThat(llmCalls.get()).isZero();
     verify(screening, never()).rank(any());
     verify(adviceWriter, never()).insertHeader(any());
+  }
+
+  @Test
+  @DisplayName("발행 실패면 run 이 PARTIAL(→ #hvy-notify)이고 published_at 을 찍지 않는다. SAVE 는 한 트랜잭션이라 픽 저장 실패 시 롤백되고 발행하지 않는다")
+  void publishFailurePartialAndSaveRollback() {
+    when(notifier.publish(any())).thenReturn(false);
+    AdvisorExecution execution = execution(AdvisorJobType.ADVISE_H60);
+    new H60AdviseJob(job).execute(execution);
+    assertThat(execution.decideStatus()).isEqualTo(AdvisorStatus.PARTIAL);
+    assertThat(execution.warnings()).anyMatch(w -> w.contains("장기 추천 Slack 발행 실패"));
+    verify(adviceWriter, never()).markPublished(anyLong(), any());
+    assertThat(tx.committed).isEqualTo(1);
+
+    when(adviceWriter.insertPicks(anyLong(), any())).thenThrow(new IllegalStateException("픽 저장 실패"));
+    assertThatThrownBy(() -> new H60AdviseJob(job).execute(execution(AdvisorJobType.ADVISE_H60))).hasMessage("픽 저장 실패");
+    assertThat(tx.rolledBack).isEqualTo(1);
+    assertThat(tx.committed).isEqualTo(1);
+    verify(notifier, org.mockito.Mockito.times(1)).publish(any());
   }
 
   @Test

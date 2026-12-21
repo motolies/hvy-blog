@@ -2,6 +2,7 @@ package kr.hvy.blog.modules.advisor.application.service;
 
 import jakarta.persistence.criteria.Predicate;
 import java.math.BigDecimal;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.util.ArrayList;
@@ -31,6 +32,9 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 @RequiredArgsConstructor
 public class AdvisorRunService {
+
+  /** 진행 메타·사용량을 받을 수 있는 상태 — 실행 중과, 본문이 아직 빠져나오는 중인 취소 */
+  static final List<AdvisorStatus> OPEN_STATUSES = List.of(AdvisorStatus.RUNNING, AdvisorStatus.CANCELED);
 
   private final AdvisorRunRepository repository;
 
@@ -70,29 +74,39 @@ public class AdvisorRunService {
   }
 
   /**
-   * 종료 상태로 전환한다. 이미 종료 상태면 덮어쓰지 않는다.
+   * 종료 상태로 전환한다. 이미 종료 상태면 덮어쓰지 않는다 — 판정과 갱신을 {@code status='RUNNING'} 조건부 UPDATE 한 문장으로 해서, 읽은 뒤 커밋된
+   * 취소(CANCELED)를 종료 상태로 덮지 않는다(2026-12-21).
+   *
+   * @return 이 호출이 run 을 닫았는가(false = 이미 종료 상태)
    */
   @Transactional(propagation = Propagation.REQUIRES_NEW)
-  public void finish(Long runId, AdvisorStatus terminalStatus, String errorMessage) {
-    AdvisorRun run = repository.findById(runId).orElseThrow(() -> notFound(runId));
-    if (!run.isRunning()) {
-      log.info("advisor run 이 이미 종료 상태라 finish 를 건너뜁니다: runId={}, status={}", runId, run.getStatus());
-      return;
-    }
-    run.finish(terminalStatus, errorMessage);
+  public boolean finish(Long runId, AdvisorStatus terminalStatus, String errorMessage) {
+    return closeIfRunning(runId, terminalStatus, errorMessage);
   }
 
   /**
    * 협조적 취소를 요청한다. RUNNING 이면 CANCELED 로 닫고 true. 잡은 단계·IC 청크 경계마다 {@link #isCancelRequested} 를 폴링해 스스로 빠져나온다
    * (실행 중인 SQL 은 끊지 못한다 — 그건 pg_cancel_backend). CollectRunService.requestCancel 과 같은 구조.
+   * 종료와 같은 조건부 UPDATE 라 막 끝난 run 을 CANCELED 로 덮지 않는다.
    */
   @Transactional(propagation = Propagation.REQUIRES_NEW)
   public boolean requestCancel(Long runId) {
+    return closeIfRunning(runId, AdvisorStatus.CANCELED, "관리자 취소 요청");
+  }
+
+  /**
+   * RUNNING 인 run 만 종료 상태로 바꾼다. 소요 시간 계산에 쓰는 시작 시각은 바뀌지 않는 값이라 먼저 읽어도 안전하다.
+   * 상태 판정은 읽은 값이 아니라 UPDATE 의 WHERE 가 한다 — 0행이면 그 사이 다른 쪽(취소·종료)이 먼저 닫았다.
+   */
+  private boolean closeIfRunning(Long runId, AdvisorStatus terminalStatus, String errorMessage) {
     AdvisorRun run = repository.findById(runId).orElseThrow(() -> notFound(runId));
-    if (!run.isRunning()) {
+    Instant now = Instant.now();
+    int updated = repository.finishIfRunning(runId, AdvisorStatus.RUNNING, terminalStatus, now,
+        Duration.between(run.getStartedAt(), now).toMillis(), AdvisorRun.clipErrorMessage(errorMessage));
+    if (updated == 0) {
+      log.info("advisor run 이 이미 종료 상태라 {} 전환을 건너뜁니다: runId={}, status={}", terminalStatus, runId, run.getStatus());
       return false;
     }
-    run.finish(AdvisorStatus.CANCELED, "관리자 취소 요청");
     return true;
   }
 
@@ -105,21 +119,22 @@ public class AdvisorRunService {
   }
 
   /**
-   * 부가 정보를 갱신한다 (단계 경계마다 + 종료 시).
+   * 부가 정보를 갱신한다 (단계 경계마다 + 종료 시). 메타 컬럼만 쓰는 조건부 UPDATE 라 상태를 건드리지 않는다 — 엔티티를 읽어 고치면 전 컬럼 UPDATE 가
+   * 그 사이 커밋된 CANCELED 를 RUNNING 으로 되돌릴 수 있었다(2026-12-21). RUNNING·CANCELED run 만 받는다(취소된 run 도 본문이 빠져나오며 남기는 메타는 받는다).
    */
   @Transactional(propagation = Propagation.REQUIRES_NEW)
   public void updateMetadata(Long runId, Map<String, Object> metadata) {
-    repository.findById(runId).ifPresent(run -> run.updateMetadata(metadata));
+    repository.updateMetadataIfOpen(runId, OPEN_STATUSES, metadata, Instant.now());
   }
 
   /**
-   * LLM 사용량을 기록한다 (종료 시 1회).
+   * LLM 사용량을 기록한다 (단계 경계·종료 시). {@link #updateMetadata} 와 같은 이유로 사용량 컬럼만 쓰는 조건부 UPDATE 다.
    */
   @Transactional(propagation = Propagation.REQUIRES_NEW)
   public void recordUsage(Long runId, String model, String promptVersion, int llmCalls, int promptTokens, int completionTokens,
       int reasoningTokens, int cachedTokens, BigDecimal costUsd) {
-    repository.findById(runId).ifPresent(run -> run.recordUsage(model, promptVersion, llmCalls, promptTokens, completionTokens,
-        reasoningTokens, cachedTokens, costUsd));
+    repository.recordUsageIfOpen(runId, OPEN_STATUSES, model, promptVersion, llmCalls, promptTokens, completionTokens, reasoningTokens, cachedTokens,
+        costUsd == null ? BigDecimal.ZERO : costUsd, Instant.now());
   }
 
   /**

@@ -41,6 +41,8 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /**
  * 판단 파이프라인 (ADVISE 평일 19:30~19:55 KST · ADVISE_ADHOC 채팅 수시 · ADVISE_H20 금요일 20:10, 종류별 차이는 {@link KindPlan}).
@@ -91,6 +93,8 @@ public class AdviseJob implements AdvisorJob {
   private final ObjectProvider<NewsFeatureService> newsFeatures;
   /** 12:00 노트의 T+5 확정 빈도표(note-v1) */
   private final RecentOutcomesService recentOutcomes;
+  /** SAVE 단계(LIVE 헤더·후보·픽·입력 스냅샷·교훈 카운트)를 한 트랜잭션으로 묶는다 */
+  private final TransactionTemplate transactionTemplate;
 
   /** 채점 단계 훅 (Phase 5 의 ScoreJob 이 구현). 없으면 IC 증분만 돈다 */
   public interface ScoreHook {
@@ -115,7 +119,7 @@ public class AdviseJob implements AdvisorJob {
       CandidateScreeningService screening, WeightSetRepository weightSets, AdvicePromptBuilder promptBuilder, PromptResources prompts,
       @Qualifier(MarketJudgeClient.JUDGE_BEAN) MarketJudgeClient judge, AdviceWriter adviceWriter, PromptInputWriter promptInputs,
       LessonRepository lessons, AdvisorNotifier notifier, ObjectProvider<ScoreHook> scoreHook, ObjectProvider<NewsFeatureService> newsFeatures,
-      RecentOutcomesService recentOutcomes) {
+      RecentOutcomesService recentOutcomes, PlatformTransactionManager transactionManager) {
     this.properties = properties;
     this.gate = gate;
     this.icService = icService;
@@ -134,6 +138,7 @@ public class AdviseJob implements AdvisorJob {
     this.scoreHook = scoreHook;
     this.newsFeatures = newsFeatures;
     this.recentOutcomes = recentOutcomes;
+    this.transactionTemplate = new TransactionTemplate(transactionManager);
   }
 
   @Override
@@ -354,7 +359,9 @@ public class AdviseJob implements AdvisorJob {
         .dataQuality(decision.quality()).guard(guarded.stats()).memoryJson(memoryJson).regime(market.regime())
         .build();
     final long[] adviceId = new long[1];
-    steps.runOrThrow("SAVE", () -> {
+    // 헤더·후보·픽·입력 스냅샷·교훈 카운트를 한 트랜잭션으로 — 중간 실패 시 헤더만 남아 재실행이 "이미 판단 있음" 으로 막히던 결함(writer 는 전부 REQUIRED 라 합류한다).
+    // 이 안에는 DB 쓰기만 둔다: LLM·Slack 호출은 앞뒤 단계에서 트랜잭션 밖으로
+    steps.runOrThrow("SAVE", () -> transactionTemplate.executeWithoutResult(tx -> {
       adviceId[0] = adviceWriter.insertHeader(header);
       adviceWriter.insertCandidates(adviceId[0], included);
       adviceWriter.insertPicks(adviceId[0], guarded.picks());
@@ -365,7 +372,7 @@ public class AdviseJob implements AdvisorJob {
         int applied = (int) included.stream().filter(c -> c.appliedLessonIds() != null && c.appliedLessonIds().contains(lesson.lessonId())).count();
         lessons.addApplied(lesson.lessonId(), applied);
       }
-    });
+    }));
     execution.putMetadata("adviceId", adviceId[0]);
     execution.putMetadata("picks", guarded.picks().size());
 
@@ -384,7 +391,8 @@ public class AdviseJob implements AdvisorJob {
       if (notifier.publish(message)) {
         adviceWriter.markPublished(adviceId[0], Instant.now());
       } else {
-        execution.warn("Slack 발행 실패 — 판단은 저장됨 (advice=" + adviceId[0] + ")");
+        // 발행 실패는 PARTIAL 로 닫아 #hvy-notify 로 올린다 — warn 만 남기면 run 이 SUCCESS 라 아무도 모른다
+        execution.markPartial("Slack 발행 실패 — 판단은 저장됨 (advice=" + adviceId[0] + ")");
       }
     });
 

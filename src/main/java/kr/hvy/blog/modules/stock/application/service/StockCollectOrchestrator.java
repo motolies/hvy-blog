@@ -1,5 +1,6 @@
 package kr.hvy.blog.modules.stock.application.service;
 
+import java.time.LocalDate;
 import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
@@ -11,7 +12,6 @@ import kr.hvy.blog.modules.stock.domain.code.CollectJobType;
 import kr.hvy.blog.modules.stock.domain.code.CollectStatus;
 import kr.hvy.blog.modules.stock.domain.code.TriggerType;
 import kr.hvy.blog.modules.stock.domain.entity.StockCollectRun;
-import kr.hvy.blog.modules.stock.domain.model.MarketClock;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -94,8 +94,9 @@ public class StockCollectOrchestrator {
         throw new CollectRequestException("KIS 앱키가 설정되지 않았습니다 (KIS_APP_KEY/KIS_APP_SECRET)");
       }
       effective.validate();
+      LocalDate targetDate = job.targetDate(effective);
       try {
-        run = runService.start(jobType, triggerType, MarketClock.today(), effective.startDate(), effective.endDate(),
+        run = runService.start(jobType, triggerType, targetDate, effective.startDate(), effective.endDate(),
             effective.toMetadata());
       } catch (DataIntegrityViolationException e) {
         // 사전 조회와 INSERT 사이에 끼어든 경합: 부분 유니크 인덱스가 막았다. 롤백된 뒤 새 트랜잭션에서 id 를 찾아 409 로 돌린다
@@ -131,37 +132,152 @@ public class StockCollectOrchestrator {
   }
 
   /**
-   * 잡 본문 + 종료 처리. 취소된 run 은 이미 CANCELED 이므로 finish 를 건너뛴다(CollectRunService 가 덮어쓰지 않음).
+   * 잡 본문 + 종료 처리. 본문이 무엇을 던지든(Error 포함) 종료 기록은 finally 에서 시도하고, Error 는 기록 뒤 다시 던진다.
+   * 2026-12 이전엔 Exception 만 잡고 실패 경로에서 메타데이터 저장이 종료 기록보다 먼저라, DB 순단·Error 때 run 이 RUNNING 으로 남아
+   * 다음 기동 전까지 같은 잡이 전부 거부될 수 있었다.
    */
   void execute(CollectJob job, CollectExecution execution) {
     Long runId = execution.runId();
     CollectJobType jobType = execution.run().getJobType();
     log.info("### 주식 수집 시작: runId={}, job={} ###", runId, jobType);
+    Throwable failure = null;
     try {
       job.execute(execution);
-      flushOrRecord(execution);
-      CollectStatus status = notifier.decideStatus(execution);
-      runService.updateMetadata(runId, execution.metadataSnapshot());
-      if (execution.isCancelRequested()) {
-        if (execution.isCanceledByParent()) {
-          // 자기 run 은 아직 RUNNING 이므로 상위 취소를 반영해 닫는다
-          runService.finish(runId, CollectStatus.CANCELED, "상위 run " + execution.parentRunId() + " 취소로 중단");
-        }
-        log.info("### 주식 수집 취소 종료: runId={}, job={}, processed={}, byParent={} ###",
-            runId, jobType, execution.processedCount(), execution.isCanceledByParent());
-        return;
-      }
-      runService.finish(runId, status, execution.failureSummary());
-      log.info("### 주식 수집 종료: runId={}, job={}, status={}, processed={}, rows={}, failures={}, flushFailures={} ###",
-          runId, jobType, status, execution.processedCount(), execution.totalRows(), execution.failureCount(),
-          execution.flushFailures());
-      notifier.afterRun(runService.get(runId), execution, status);
-    } catch (Exception e) {
+    } catch (Throwable e) {
+      failure = e;
       log.error("### 주식 수집 실패: runId={}, job={} ###", runId, jobType, e);
-      flushOrRecord(execution);
-      runService.updateMetadata(runId, execution.metadataSnapshot());
-      runService.finish(runId, CollectStatus.FAILED, e.toString());
-      notifier.afterFailure(runService.get(runId), execution, e);
+    } finally {
+      close(execution, failure);
+    }
+    if (failure instanceof Error error) {
+      throw error;
+    }
+  }
+
+  /** 종료 처리에서 정한 종료 상태와 사유 */
+  private record Closing(CollectStatus status, String message) {
+  }
+
+  /**
+   * 종료 처리: 종료 상태 결정({@link #decide}) → 상태·메타 기록({@link #record}) → 로그·Slack. 상태 결정(최종 flush·취소 확인·상태 판정)이
+   * 무엇을 던지든 FAILED 로 정하고 원래 예외는 로그로 남겨, 어떤 경우에도 {@link #record} 를 한 번은 실행한다(RUNNING 잔류 방지).
+   * RuntimeException 은 삼키고, 상태 결정 중 Error 는 기록·알림 뒤 다시 던진다.
+   * 취소는 자기 run 이면 이미 CANCELED 라 메타만 남고(상태는 CollectRunService 가 덮어쓰지 않음), 상위 취소면 CANCELED 로 닫는다.
+   */
+  private void close(CollectExecution execution, Throwable failure) {
+    Long runId = execution.runId();
+    CollectJobType jobType = execution.run().getJobType();
+    Closing decided;
+    Throwable closeError = null;
+    try {
+      decided = decide(execution, failure);
+    } catch (Throwable e) {
+      closeError = e;
+      log.error("### 주식 수집 종료 상태 결정 실패 — FAILED 로 닫습니다: runId={}, job={} ###", runId, jobType, e);
+      decided = new Closing(CollectStatus.FAILED, (failure == null ? "" : describe(failure) + " / ") + "종료 처리 실패: " + describe(e));
+    }
+    Closing closing = decided;
+    record(execution, closing.status(), closing.message());
+    Throwable cause = failure != null ? failure : closeError;
+    if (cause != null) {
+      notifyQuietly(() -> notifier.afterFailure(currentRun(execution), execution, cause));
+    } else if (closing.status() == CollectStatus.CANCELED) {
+      log.info("### 주식 수집 취소 종료: runId={}, job={}, processed={}, byParent={} ###",
+          runId, jobType, execution.processedCount(), execution.isCanceledByParent());
+    } else {
+      log.info("### 주식 수집 종료: runId={}, job={}, status={}, processed={}, rows={}, failures={}, flushFailures={} ###",
+          runId, jobType, closing.status(), execution.processedCount(), execution.totalRows(), execution.failureCount(),
+          execution.flushFailures());
+      notifyQuietly(() -> notifier.afterRun(currentRun(execution), execution, closing.status()));
+    }
+    if (closeError instanceof Error error) {
+      throw error;
+    }
+  }
+
+  /**
+   * 예외 설명(toString). 재정의된 toString 이 다시 던져도 종료 기록을 막지 않게 클래스 이름으로 대신한다.
+   */
+  private static String describe(Throwable throwable) {
+    try {
+      return String.valueOf(throwable);
+    } catch (RuntimeException e) {
+      return throwable.getClass().getName();
+    }
+  }
+
+  /**
+   * 종료 상태와 사유를 정한다: 최종 flush 후 본문 실패면 FAILED, 취소면 CANCELED(상위 취소 사유 구분), 아니면 실패 건수로 SUCCESS/PARTIAL.
+   */
+  private Closing decide(CollectExecution execution, Throwable failure) {
+    flushOrRecord(execution);
+    if (failure != null) {
+      return new Closing(CollectStatus.FAILED, failure.toString());
+    }
+    if (execution.isCancelRequested()) {
+      return new Closing(CollectStatus.CANCELED,
+          execution.isCanceledByParent() ? "상위 run " + execution.parentRunId() + " 취소로 중단" : "관리자 취소 요청");
+    }
+    return new Closing(notifier.decideStatus(execution), execution.failureSummary());
+  }
+
+  /**
+   * 종료 상태와 메타데이터를 한 트랜잭션으로 기록한다. 실패하면 메타 없이 상태만 1회 재시도하고(메타 직렬화 같은 결정적 실패도 RUNNING 으로
+   * 남지 않게), 그 뒤 메타를 한 번 더 시도한다. 재시도까지 실패하면 run 은 RUNNING 으로 남으므로 #hvy-error 로 알리고,
+   * 다음 기동 정리(또는 관리자 취소)가 닫는다.
+   */
+  private void record(CollectExecution execution, CollectStatus status, String message) {
+    Long runId = execution.runId();
+    Map<String, Object> metadata = null;
+    try {
+      metadata = execution.metadataSnapshot();
+      runService.close(runId, status, message, metadata);
+      return;
+    } catch (RuntimeException first) {
+      log.error("run 종료 기록 실패 — 메타데이터 없이 1회 재시도: runId={}, status={}", runId, status, first);
+    }
+    try {
+      runService.finish(runId, status, message);
+    } catch (RuntimeException second) {
+      log.error("run 종료 기록 재시도 실패 — RUNNING 으로 남아 다음 기동 정리 전까지 같은 잡이 거부됩니다: runId={}, status={}",
+          runId, status, second);
+      // Slack 은 DB 와 무관하게 나갈 수 있다 — 같은 잡이 계속 거부되는 원인을 바로 알 수 있게 한다
+      notifyQuietly(() -> notifier.notifyText(String.format(
+          "[주식 수집 종료 기록 실패] run=%d %s 를 %s 로 닫지 못해 RUNNING 으로 남았습니다(원인: %s). DB 복구 후 "
+              + "POST /api/stock/admin/collect/runs/%d/cancel 또는 재기동으로 정리하세요",
+          runId, execution.run().getJobType(), status, second, runId), true));
+      return;
+    }
+    if (metadata == null) {
+      return;   // 메타 스냅샷 자체가 실패했다 — 상태만 남긴다
+    }
+    try {
+      runService.updateMetadata(runId, metadata);
+    } catch (RuntimeException e) {
+      log.warn("run 메타데이터 저장 실패(상태는 기록됨): runId={}, cause={}", runId, e.toString());
+    }
+  }
+
+  /**
+   * 알림용 최신 run. DB 조회가 실패하면 실행 컨텍스트가 들고 있는 run 으로 대신한다(알림 본문은 id·잡 유형만 쓴다).
+   */
+  private StockCollectRun currentRun(CollectExecution execution) {
+    try {
+      return runService.get(execution.runId());
+    } catch (RuntimeException e) {
+      log.warn("알림용 run 조회 실패 — 실행 컨텍스트의 run 으로 대신: runId={}, cause={}", execution.runId(), e.toString());
+      return execution.run();
+    }
+  }
+
+  /**
+   * 알림은 종료 기록 뒤의 부가 동작이라 실패해도 run 상태나 호출자에 영향을 주지 않는다.
+   */
+  private static void notifyQuietly(Runnable notification) {
+    try {
+      notification.run();
+    } catch (RuntimeException e) {
+      log.error("수집 결과 알림 실패(무시): {}", e.toString(), e);
     }
   }
 

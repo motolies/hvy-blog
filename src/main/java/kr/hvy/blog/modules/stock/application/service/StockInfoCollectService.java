@@ -104,15 +104,17 @@ public class StockInfoCollectService implements CollectJob {
         execution.recordFailure(ticker, e.getMessage());
       }
     });
-    int applied = transactionTemplate.execute(status -> apply(fetched));
+    int applied = transactionTemplate.execute(status -> apply(fetched, execution));
     execution.addRows(applied);
     return new InfoResult(tickers.size(), fetched.size(), applied, mismatch.get());
   }
 
   /**
    * 조회 결과를 마스터에 반영한다. 기존 종목은 상장일 보강·상장폐지 반영, 미지 종목은 상폐일이 있을 때만 비활성 행으로 생성.
+   * 새로 만들 행인데 종목명(약명·정식명)이 모두 비어 있으면 그 행만 건너뛰고 실패로 기록한다 — stock_name NOT NULL 위반은 커밋 시점에
+   * 터져 한 트랜잭션의 전 종목 반영을 롤백시킨다(2026-12 이전).
    */
-  int apply(List<Fetched> outputs) {
+  int apply(List<Fetched> outputs, CollectExecution execution) {
     int applied = 0;
     for (Fetched item : outputs) {
       String ticker = item.ticker();
@@ -124,11 +126,17 @@ public class StockInfoCollectService implements CollectJob {
         if (delisting == null) {
           continue;
         }
+        String name = StringUtils.defaultIfBlank(StringUtils.trimToNull(info.shortName()), StringUtils.trimToNull(info.name()));
+        if (name == null) {
+          log.warn("주식기본조회 종목명이 비어 비활성 마스터 행을 만들지 않음: ticker={}, delisting={}", ticker, delisting);
+          execution.recordFailure(ticker, "종목명이 비어 마스터 행을 만들 수 없음(stock_name NOT NULL)");
+          continue;
+        }
         MarketType market = StringUtils.isNotBlank(info.kosdaqListingDate()) && KisValues.date(info.kosdaqListingDate()) != null
             ? MarketType.KOSDAQ : MarketType.KOSPI;
         masterRepository.save(StockMaster.builder()
             .ticker(ticker)
-            .stockName(StringUtils.abbreviate(StringUtils.defaultIfBlank(info.shortName(), info.name()), 100))
+            .stockName(StringUtils.abbreviate(name, 100))
             .marketType(market)
             .securityGroup(StringUtils.defaultIfBlank(info.securityGroup(), "ST"))
             .standardCode(StringUtils.trimToNull(info.standardCode()))

@@ -165,7 +165,8 @@ public class MorningCheckJob implements AdvisorJob {
     if (notifier.publish(message)) {
       checkWriter.markPublished(checkId, Instant.now());
     } else {
-      execution.warn("아침 점검 Slack 발행 실패 (check=" + checkId + ")");
+      // 발행 실패는 PARTIAL 로 닫아 #hvy-notify 로 올린다
+      execution.markPartial("아침 점검 Slack 발행 실패 (check=" + checkId + ")");
     }
   }
 

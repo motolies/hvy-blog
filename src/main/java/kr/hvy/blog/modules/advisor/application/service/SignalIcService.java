@@ -33,6 +33,9 @@ import org.springframework.stereotype.Service;
 @RequiredArgsConstructor
 public class SignalIcService {
 
+  /** tb_advisor_weight_set.reason 컬럼 길이 */
+  static final int REASON_MAX_LENGTH = 500;
+
   private final NamedParameterJdbcTemplate jdbc;
   private final SignalIcWriter icWriter;
   private final WeightSetRepository weightSets;
@@ -112,13 +115,17 @@ public class SignalIcService {
    * <p>
    * 배수의 출발점(base_weight·enabled)은 그 호라이즌의 활성 세트, 없으면(h=20 의 첫 학습) DAILY 활성 세트다 — 사전 가중치는 호라이즌과 무관한 설계값이다.
    * learn=false 호라이즌(60·180)은 IllegalArgumentException: 모니터링 IC 로 가중치를 만들지 않는다.
+   * <p>
+   * 주간 배수 변동 상한(ic.max-multiplier-step, 2026-12-21)은 출처가 BACKFILL 이 아니고 출발 세트가 같은 호라이즌의 활성 세트일 때만 적용한다 —
+   * DAILY 세트로 폴백한 h=20 첫 학습은 다른 호라이즌의 배수라 이어받지 않는다. 상한에 걸린 시그널 수와 코드는 세트 reason 에도 남긴다.
    */
   public Optional<WeightSet> proposeWeightSet(int horizonDays, LocalDate asOf, WeightSetSource source, Long runId) {
     if (!properties.isLearnHorizon(horizonDays)) {
       throw new IllegalArgumentException("가중치 학습 호라이즌이 아닙니다: h=" + horizonDays + " (학습 " + properties.learnHorizons() + ")");
     }
     AdvisorProperties.Ic ic = properties.getIc();
-    WeightSet current = weightSets.active(horizonDays)
+    Optional<WeightSet> sameHorizon = weightSets.active(horizonDays);
+    WeightSet current = sameHorizon
         .or(() -> weightSets.active(properties.getHorizonDays()))
         .orElseThrow(() -> new IllegalStateException("활성 가중치 세트가 없습니다 (h=" + horizonDays + ", DAILY 폴백 포함)"));
     int windowDays = properties.icWindowDays(horizonDays);
@@ -130,7 +137,8 @@ public class SignalIcService {
       return Optional.empty();
     }
     String horizonLabel = horizonDays == properties.getHorizonDays() ? "" : " h=" + horizonDays;
-    List<SignalWeightRow> weights = SignalWeightMath.apply(stats, current.weights(), ic);
+    boolean sameHorizonPrevious = sameHorizon.isPresent();
+    List<SignalWeightRow> weights = SignalWeightMath.apply(stats, current.weights(), ic, source, sameHorizonPrevious);
     String degenerate = "";
     if (SignalWeightMath.learnedWeightsAllZero(weights)) {
       // 하한 0(2026-10-16)에서 전 학습 시그널 ĪC ≤ −IC_ref 면 점수가 비학습 시그널(VALUE_RANK)만 남는다 — 저장은 하되 사유에 남긴다
@@ -143,12 +151,31 @@ public class SignalIcService {
         .nEff(minNEff)
         .source(source)
         .active(false)
-        .reason(source + horizonLabel + " IC 창 " + windowDays + "일, n_eff " + String.format("%.1f", minNEff) + degenerate)
+        .reason(abbreviate(source + horizonLabel + " IC 창 " + windowDays + "일, n_eff " + String.format("%.1f", minNEff) + degenerate
+            + stepSummary(weights, SignalWeightMath.stepLimit(ic, source, sameHorizonPrevious)), REASON_MAX_LENGTH))
         .runId(runId)
         .weights(weights)
         .horizonDays(horizonDays)
         .build();
     return Optional.of(proposed);
+  }
+
+  /**
+   * 세트 reason 에 붙일 변동 상한 요약: " · 주간 변동 상한 ±0.25 2개: MOM_20D, TV_SURGE". 상한이 꺼졌거나 걸린 시그널이 없으면 빈 문자열(기존 reason 그대로).
+   */
+  static String stepSummary(List<SignalWeightRow> weights, double step) {
+    if (step <= 0) {
+      return "";
+    }
+    List<String> capped = weights.stream().filter(SignalWeightMath::isStepCapped).map(SignalWeightRow::signalCode).toList();
+    return capped.isEmpty() ? "" : String.format(" · %s ±%.2f %d개: %s", SignalWeightMath.STEP_NOTE_PREFIX, step, capped.size(), String.join(", ", capped));
+  }
+
+  /**
+   * 컬럼 길이(tb_advisor_weight_set.reason VARCHAR 500)를 넘지 않게 자른다.
+   */
+  static String abbreviate(String text, int max) {
+    return text.length() <= max ? text : text.substring(0, max - 1) + "…";
   }
 
   /**

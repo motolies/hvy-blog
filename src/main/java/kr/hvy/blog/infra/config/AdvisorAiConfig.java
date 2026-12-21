@@ -33,8 +33,8 @@ import org.springframework.web.client.RestClient;
 
 /**
  * advisor 모듈의 LLM 조립. 공급자는 둘이다 — <b>Claude(Messages API)가 1순위, OpenAI(Responses API)가 폴백</b>(2026-11-11).
- * 역할(judge 판단 / assist 보조 / chat Slack 채팅 봇)마다 "Claude 모델 + OpenAI 모델 + 둘을 감싼 {@link FallbackChatModel}" 한 벌을 두고,
- * ChatClient 3종과 MarketJudgeClient 2종은 래퍼 위에 올린다. 호출부는 공급자를 모른다.
+ * 역할(judge 판단 / assist 보조 / chat Slack 채팅 봇 / judgeTools 도구 판단 섀도)마다 "Claude 모델 + OpenAI 모델 + 둘을 감싼 {@link FallbackChatModel}" 한 벌을 두고,
+ * ChatClient 4종과 MarketJudgeClient 3종은 래퍼 위에 올린다. 호출부는 공급자를 모른다.
  * <ul>
  *   <li>폴백하는 경우: Claude 의 소진(크레딧·지출 한도)·장애(재시도 후 429·5xx·529, 타임아웃, 401·403·404)·거부(refusal).
  *       요청 오류(400)·출력 절단은 폴백하지 않고 실패한다 — 다른 공급자가 대신 답하면 버그가 가려진다</li>
@@ -86,6 +86,20 @@ public class AdvisorAiConfig {
   public static final String JUDGE_FALLBACK_MODEL = "judgeFallbackChatModel";
   public static final String ASSIST_FALLBACK_MODEL = "assistFallbackChatModel";
   public static final String CHAT_FALLBACK_MODEL = "chatFallbackChatModel";
+  /**
+   * 도구 판단(LLM_TOOLS 섀도, 2026-12-21) 한 벌 — judge 와 같은 모델 ID·출력 상한·클라이언트(300초)에 도구 루프용 설정(자동 캐싱·강제 마무리)만 다르다.
+   * judge 빈은 도구가 없어 강제 마무리가 0 이라 그대로 쓰면 상한 초과 뒤에도 모델이 도구를 계속 부를 수 있다
+   */
+  public static final String JUDGE_TOOLS_MODEL = "judgeToolsResponsesChatModel";
+  public static final String JUDGE_TOOLS_CLAUDE_MODEL = "judgeToolsClaudeChatModel";
+  public static final String JUDGE_TOOLS_FALLBACK_MODEL = "judgeToolsFallbackChatModel";
+  public static final String JUDGE_TOOLS = "judgeToolsChatClient";
+  /**
+   * 도구 판단 ChatClient 의 ToolCallingManager 상한 배수. 정확한 한도(advisor.shadow.tools.max-calls·max-calls-per-tool)는 도구 실행기
+   * (JudgeToolCallback)가 세고 초과 호출을 오류 응답으로 돌려주며 tb_advisor_tool_call 에 남긴다 — 매니저가 먼저 막으면 그 호출은 기록되지 않으므로
+   * 매니저는 그 위의 안전망이다
+   */
+  static final int TOOLS_MANAGER_BACKSTOP_FACTOR = 2;
 
   /**
    * Responses API HTTP 클라이언트(3모델 공유). openAiRestClient 는 api_log 적재·전송 재시도 off 라 재시도는 이 클라이언트가 한다.
@@ -126,6 +140,17 @@ public class AdvisorAiConfig {
   }
 
   /**
+   * 도구 판단용 ChatModel(LLM_TOOLS 섀도) — judge 와 같은 모델·출력 상한. 도구 결과가 advisor.shadow.tools.max-calls 이상 쌓이면 tool_choice=none 으로
+   * 답을 강제한다(Claude 가 턴 도중 실패하면 이 모델이 도구 루프를 이어받으므로 같은 상한이 필요하다).
+   */
+  @Bean(JUDGE_TOOLS_MODEL)
+  public OpenAiResponsesChatModel judgeToolsResponsesChatModel(OpenAiResponsesClient client, AdvisorProperties properties) {
+    AdvisorProperties.Model model = properties.getModel();
+    return new OpenAiResponsesChatModel(client, chatOptions(model.getJudge(), model.getJudgeMaxCompletionTokens(), model.getJudgeTemperature()).build(),
+        Math.max(1, properties.getShadow().getTools().getMaxCalls()));
+  }
+
+  /**
    * Anthropic SDK 클라이언트(싱글턴). 전송은 claudeApiRestClient(→ tb_api_log)이고 SDK 에는 자격 증명을 주지 않는다 — 키는 RestClient 인터셉터가
    * 호출 시점에 넣으므로 ANTHROPIC_API_KEY 가 비어 있어도 기동된다. SDK 재시도는 꺼져 있다(재시도는 {@link ClaudeMessagesClient}).
    */
@@ -161,6 +186,18 @@ public class AdvisorAiConfig {
   public ClaudeMessagesChatModel judgeClaudeChatModel(@Qualifier(CLAUDE_CLIENT) ClaudeMessagesClient client, AdvisorProperties properties) {
     AdvisorProperties.Claude claude = properties.getClaude();
     return new ClaudeMessagesChatModel(client, new ClaudeModelSettings(claude.getJudge(), claude.getJudgeMaxTokens(), claude.getJudgeEffort(), false, 0));
+  }
+
+  /**
+   * 도구 판단용 Claude 모델(LLM_TOOLS 섀도). judge 와 같은 모델 ID·max_tokens·effort·클라이언트(응답 타임아웃 advisor.claude.timeout-seconds)이고,
+   * 도구 루프가 라운드마다 같은 입력(후보 표 payload)을 재전송하므로 자동 프롬프트 캐싱을 켜고, 도구 결과가 advisor.shadow.tools.max-calls 이상 쌓이면
+   * tool_choice=none 으로 답을 강제한다(채팅 모델과 같은 방식).
+   */
+  @Bean(JUDGE_TOOLS_CLAUDE_MODEL)
+  public ClaudeMessagesChatModel judgeToolsClaudeChatModel(@Qualifier(CLAUDE_CLIENT) ClaudeMessagesClient client, AdvisorProperties properties) {
+    AdvisorProperties.Claude claude = properties.getClaude();
+    return new ClaudeMessagesChatModel(client, new ClaudeModelSettings(claude.getJudge(), claude.getJudgeMaxTokens(), claude.getJudgeEffort(), true,
+        Math.max(1, properties.getShadow().getTools().getMaxCalls())));
   }
 
   /**
@@ -207,6 +244,17 @@ public class AdvisorAiConfig {
   @Bean(JUDGE_FALLBACK_MODEL)
   public FallbackChatModel judgeFallbackChatModel(@Qualifier(JUDGE_CLAUDE_MODEL) ClaudeMessagesChatModel claudeModel,
       @Qualifier(JUDGE_MODEL) OpenAiResponsesChatModel openAiModel, LlmProviderGate claudeGate, AdvisorProperties properties) {
+    return new FallbackChatModel(LlmProvider.CLAUDE, properties.getClaude().getJudge(), claudeModel,
+        () -> properties.claudeReady(properties.getClaude().getJudge()),
+        openAiModel, () -> properties.openAiReady(properties.getModel().getJudge()), claudeGate);
+  }
+
+  /**
+   * 도구 판단용 폴백 래퍼(LLM_TOOLS 섀도) — judge 와 같은 준비 판정·게이트. 도구 루프 도중 OpenAI 로 넘어가면 그 호출은 끝까지 OpenAI 가 맡는다(STICKY).
+   */
+  @Bean(JUDGE_TOOLS_FALLBACK_MODEL)
+  public FallbackChatModel judgeToolsFallbackChatModel(@Qualifier(JUDGE_TOOLS_CLAUDE_MODEL) ClaudeMessagesChatModel claudeModel,
+      @Qualifier(JUDGE_TOOLS_MODEL) OpenAiResponsesChatModel openAiModel, LlmProviderGate claudeGate, AdvisorProperties properties) {
     return new FallbackChatModel(LlmProvider.CLAUDE, properties.getClaude().getJudge(), claudeModel,
         () -> properties.claudeReady(properties.getClaude().getJudge()),
         openAiModel, () -> properties.openAiReady(properties.getModel().getJudge()), claudeGate);
@@ -274,6 +322,34 @@ public class AdvisorAiConfig {
     return ChatClient.builder(chatModel, observations, null, null,
             ToolCallingAdvisor.builder().toolCallingManager(manager).conversationHistoryEnabled(true))
         .build();
+  }
+
+  /**
+   * 도구 판단용 ChatClient(LLM_TOOLS 섀도) — 채팅 ChatClient 와 같은 조립(5-인자 builder 로 커스텀 ToolCallingManager, RETURN_ERROR_RESPONSE, 대화 이력 on).
+   * 정확한 호출 한도는 도구 실행기가 세어 초과 호출을 오류 응답 + 기록으로 남기므로, 매니저 상한은 그 {@value #TOOLS_MANAGER_BACKSTOP_FACTOR}배의 안전망이다.
+   * 강제 마무리(tool_choice=none)는 공급자 모델이 advisor.shadow.tools.max-calls 에서 건다.
+   */
+  @Bean(JUDGE_TOOLS)
+  public ChatClient judgeToolsChatClient(@Qualifier(JUDGE_TOOLS_FALLBACK_MODEL) FallbackChatModel judgeToolsModel, AdvisorProperties properties,
+      ObjectProvider<ObservationRegistry> observationRegistry) {
+    AdvisorProperties.Tools tools = properties.getShadow().getTools();
+    ToolCallingManager manager = ToolCallingManager.builder()
+        .maxCallsPerTool(Math.max(1, tools.getMaxCallsPerTool()) * TOOLS_MANAGER_BACKSTOP_FACTOR)
+        .maxTotalToolCalls(Math.max(1, tools.getMaxCalls()) * TOOLS_MANAGER_BACKSTOP_FACTOR)
+        .onLimitExceeded(ToolCallLimitBehavior.RETURN_ERROR_RESPONSE)
+        .build();
+    ObservationRegistry observations = observationRegistry.getIfAvailable(() -> ObservationRegistry.NOOP);
+    return ChatClient.builder(judgeToolsModel, observations, null, null,
+            ToolCallingAdvisor.builder().toolCallingManager(manager).conversationHistoryEnabled(true))
+        .build();
+  }
+
+  /**
+   * 도구 판단용 MarketJudgeClient 빈(LLM_TOOLS 섀도의 callWithTools). 모델 힌트는 judge 모델 ID.
+   */
+  @Bean(MarketJudgeClient.JUDGE_TOOLS_BEAN)
+  public MarketJudgeClient judgeToolsClient(@Qualifier(JUDGE_TOOLS) ChatClient judgeToolsChatClient, AdvisorProperties properties) {
+    return new MarketJudgeClient(judgeToolsChatClient, properties.getModel().getJudge());
   }
 
   /**

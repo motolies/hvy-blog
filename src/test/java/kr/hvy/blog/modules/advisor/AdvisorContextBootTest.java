@@ -22,10 +22,14 @@ import kr.hvy.blog.modules.advisor.application.chat.SlackSocketModeRunner;
 import kr.hvy.blog.modules.advisor.application.service.AdviseJob;
 import kr.hvy.blog.modules.advisor.application.service.AdvisorJson;
 import kr.hvy.blog.modules.advisor.application.service.AdvisorOrchestrator;
+import kr.hvy.blog.modules.advisor.application.judge.tool.JudgeMarketToolkit;
+import kr.hvy.blog.modules.advisor.application.judge.tool.LlmToolShadowRunner;
 import kr.hvy.blog.modules.advisor.application.service.MarketJudgeClient;
+import kr.hvy.blog.modules.advisor.application.service.ToolShadowRunner;
 import kr.hvy.blog.modules.advisor.application.service.WeeklyReviewJob;
 import kr.hvy.blog.modules.advisor.client.claude.ClaudeMessagesChatModel;
 import kr.hvy.blog.modules.advisor.client.claude.ClaudeMessagesClient;
+import kr.hvy.blog.modules.advisor.client.claude.ClaudeModelSettings;
 import kr.hvy.blog.modules.advisor.client.llm.FallbackChatModel;
 import kr.hvy.blog.modules.advisor.client.llm.LlmFailureKind;
 import kr.hvy.blog.modules.advisor.client.llm.LlmProvider;
@@ -42,6 +46,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.ai.chat.model.ChatResponse;
 import org.springframework.ai.chat.prompt.Prompt;
+import org.springframework.ai.support.ToolCallbacks;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.ApplicationContext;
@@ -79,13 +84,17 @@ class AdvisorContextBootTest {
     assertThat(context.getBean(WeeklyReviewJob.class)).isNotNull();
     assertThat(context.getBean(MarketJudgeClient.JUDGE_BEAN, MarketJudgeClient.class)).isNotNull();
     assertThat(context.getBean(MarketJudgeClient.ASSIST_BEAN, MarketJudgeClient.class)).isNotNull();
-    assertThat(context.getBeansOfType(OpenAiResponsesChatModel.class)).as("역할별 Responses 모델 judge/assist/chat")
-        .containsOnlyKeys(AdvisorAiConfig.JUDGE_MODEL, AdvisorAiConfig.ASSIST_MODEL, AdvisorAiConfig.CHAT_MODEL);
+    assertThat(context.getBean(MarketJudgeClient.JUDGE_TOOLS_BEAN, MarketJudgeClient.class)).as("도구 판단(LLM_TOOLS 섀도)").isNotNull();
+    assertThat(context.getBean(ToolShadowRunner.class)).as("도구 섀도 구현 — AdviseJob 이 ObjectProvider 로 받는다").isInstanceOf(LlmToolShadowRunner.class);
+    assertThat(context.getBeansOfType(OpenAiResponsesChatModel.class)).as("역할별 Responses 모델 judge/assist/chat/judgeTools")
+        .containsOnlyKeys(AdvisorAiConfig.JUDGE_MODEL, AdvisorAiConfig.ASSIST_MODEL, AdvisorAiConfig.CHAT_MODEL, AdvisorAiConfig.JUDGE_TOOLS_MODEL);
     assertThat(context.getBean("openAiRestClient", RestClient.class)).as("api_log 적재 RestClient").isNotNull();
-    assertThat(context.getBeansOfType(ClaudeMessagesChatModel.class)).as("역할별 Claude 모델 judge/assist/chat")
-        .containsOnlyKeys(AdvisorAiConfig.JUDGE_CLAUDE_MODEL, AdvisorAiConfig.ASSIST_CLAUDE_MODEL, AdvisorAiConfig.CHAT_CLAUDE_MODEL);
+    assertThat(context.getBeansOfType(ClaudeMessagesChatModel.class)).as("역할별 Claude 모델 judge/assist/chat/judgeTools")
+        .containsOnlyKeys(AdvisorAiConfig.JUDGE_CLAUDE_MODEL, AdvisorAiConfig.ASSIST_CLAUDE_MODEL, AdvisorAiConfig.CHAT_CLAUDE_MODEL,
+            AdvisorAiConfig.JUDGE_TOOLS_CLAUDE_MODEL);
     assertThat(context.getBeansOfType(FallbackChatModel.class)).as("역할별 폴백 래퍼 — ChatClient 가 올라가는 모델")
-        .containsOnlyKeys(AdvisorAiConfig.JUDGE_FALLBACK_MODEL, AdvisorAiConfig.ASSIST_FALLBACK_MODEL, AdvisorAiConfig.CHAT_FALLBACK_MODEL);
+        .containsOnlyKeys(AdvisorAiConfig.JUDGE_FALLBACK_MODEL, AdvisorAiConfig.ASSIST_FALLBACK_MODEL, AdvisorAiConfig.CHAT_FALLBACK_MODEL,
+            AdvisorAiConfig.JUDGE_TOOLS_FALLBACK_MODEL);
     assertThat(context.getBeansOfType(LlmProviderGate.class)).as("Claude 차단 게이트는 세 역할이 하나를 공유한다").hasSize(1);
     assertThat(context.getBean("claudeApiRestClient", RestClient.class)).as("Claude 용 api_log 적재 RestClient(OAuth ping 용 claudeRestClient 와 별개)").isNotNull();
     assertThat(context.getBean("claudeChatApiRestClient", RestClient.class)).as("채팅 전용 Claude RestClient — 응답 타임아웃이 짧다")
@@ -237,6 +246,47 @@ class AdvisorContextBootTest {
         assertThat(request.tools()).as("판단 호출에는 도구가 없다").isEmpty();
       }
       verifyNoInteractions(responsesClient, chatClaudeClient);
+    }
+
+    /**
+     * 도구 판단 빈(LLM_TOOLS 섀도, 2026-12-21): judge 와 같은 Claude 모델·max_tokens·effort·판단용 클라이언트로 나가고, 도구 루프용으로 자동 캐싱과
+     * 강제 마무리(= advisor.shadow.tools.max-calls)가 켜져 있으며, 도구와 구조화 출력이 한 요청에 실린다. OpenAI 쪽도 같은 강제 마무리 상한이다.
+     */
+    @Test
+    void judgeToolsCallCarriesToolsSchemaAndToolLoopSettings() {
+      when(claudeClient.create(any())).thenReturn(claudeMessage(CLAUDE_OK));
+      AdvisorProperties properties = context.getBean(AdvisorProperties.class);
+      int maxCalls = properties.getShadow().getTools().getMaxCalls();
+
+      MarketJudgeClient.ToolsResult<Map> result = context.getBean(MarketJudgeClient.JUDGE_TOOLS_BEAN, MarketJudgeClient.class).callWithTools("s", "{}",
+          OK_SCHEMA, Map.class, java.util.List.of(ToolCallbacks.from(context.getBean(JudgeMarketToolkit.class))), Map.of("k", "v"),
+          java.time.Instant.now().plusSeconds(60));
+
+      assertThat(result.result().provider()).isEqualTo(LlmProvider.CLAUDE);
+      assertThat(result.rounds()).isEqualTo(1);
+      ArgumentCaptor<MessageCreateParams> captor = ArgumentCaptor.forClass(MessageCreateParams.class);
+      verify(claudeClient).create(captor.capture());
+      MessageCreateParams request = captor.getValue();
+      assertThat(request.model().asString()).isEqualTo("claude-judge-x");
+      assertThat(request.maxTokens()).isEqualTo(1234L);
+      assertThat(request.outputConfig().orElseThrow().effort().orElseThrow().asString()).isEqualTo("high");
+      assertThat(request.outputConfig().orElseThrow().format()).as("구조화 출력").isPresent();
+      assertThat(request.tools().orElseThrow()).as("…와 도구가 한 요청에").hasSize(2);
+      assertThat(request.cacheControl()).as("도구 루프는 자동 캐싱").isPresent();
+      verifyNoInteractions(responsesClient, chatClaudeClient);
+
+      ClaudeModelSettings settings = (ClaudeModelSettings) ReflectionTestUtils.getField(
+          context.getBean(AdvisorAiConfig.JUDGE_TOOLS_CLAUDE_MODEL, ClaudeMessagesChatModel.class), "settings");
+      assertThat(settings.forceFinishAfterToolCalls()).isEqualTo(maxCalls);
+      assertThat(settings.autoCache()).isTrue();
+      OpenAiResponsesChatModel openAi = context.getBean(AdvisorAiConfig.JUDGE_TOOLS_MODEL, OpenAiResponsesChatModel.class);
+      assertThat(ReflectionTestUtils.getField(openAi, "forceFinishAfterToolCalls")).isEqualTo(maxCalls);
+      assertThat(openAi.getOptions().getModel()).as("폴백은 OpenAI judge 모델").isEqualTo("judge-x");
+      assertThat(openAi.getOptions().getMaxTokens()).isEqualTo(777);
+      ClaudeModelSettings judgeSettings = (ClaudeModelSettings) ReflectionTestUtils.getField(
+          context.getBean(AdvisorAiConfig.JUDGE_CLAUDE_MODEL, ClaudeMessagesChatModel.class), "settings");
+      assertThat(judgeSettings.forceFinishAfterToolCalls()).as("기존 judge 빈은 그대로(도구 없음)").isZero();
+      assertThat(judgeSettings.autoCache()).isFalse();
     }
 
     /**

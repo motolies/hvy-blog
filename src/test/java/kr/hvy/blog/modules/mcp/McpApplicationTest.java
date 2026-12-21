@@ -71,7 +71,8 @@ class McpApplicationTest {
     @Autowired ApplicationContext context;
     @Test void bothModulesStartWithoutCredentials() {
       assertThat(context.getBeansOfType(McpConfig.class)).hasSize(1);
-      assertThat(context.getBeansOfType(OpenAiResponsesChatModel.class)).hasSize(3);
+      // judge·assist·chat + 도구 판단 섀도 judgeTools(2026-12-21, AdvisorAiConfig.JUDGE_TOOLS_MODEL)
+      assertThat(context.getBeansOfType(OpenAiResponsesChatModel.class)).hasSize(4);
     }
   }
 

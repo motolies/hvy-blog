@@ -289,6 +289,8 @@ class AdvisorChatToolPgTest {
     @SuppressWarnings("unchecked")
     List<Map<String, Object>> variants = (List<Map<String, Object>>) perf.get("variants");
     assertThat(variants).extracting(v -> v.get("variant")).contains("LIVE", "QUANT_TOPN");
+    assertThat(variants).as("동일가중 벤치(2026-12-21): 채점이 없으면 eqPicks 0, null 값 키(meanExcessEq·hitRateEq)는 빠진다")
+        .allSatisfy(v -> assertThat(v).containsEntry("eqPicks", 0).doesNotContainKeys("meanExcessEq", "hitRateEq"));
     assertThat((String) perf.get("note")).contains("표본");
     assertThat(scope.calls()).containsExactly("latestAdvice", "adviceChecks", "screeningTop", "performanceSummary");
   }

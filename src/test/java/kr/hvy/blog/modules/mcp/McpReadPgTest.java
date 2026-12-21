@@ -172,9 +172,9 @@ class McpReadPgTest {
   }
 
   @Test void perToolStatementTimeout() {
-    // screeningTop 실시간 경로만 15s(트랜잭션 20s), 나머지는 5s(10s) — 2026-10-16 P1-7
+    // screeningTop 실시간 경로(2026-10-16 P1-7)·signalIc 국면별 조회(2026-12-21)만 15s(트랜잭션 20s), 나머지는 5s(10s)
     var manager = tx.getTransactionManager(); // jdbc 와 같은 DataSource 여야 SET LOCAL 이 같은 커넥션에 적용된다
-    for (var expected : Map.of("screeningTop", "15s", "testRead", "5s").entrySet()) {
+    for (var expected : Map.of("screeningTop", "15s", "signalIc", "15s", "testRead", "5s").entrySet()) {
       var callback = org.mockito.Mockito.mock(org.springframework.ai.tool.ToolCallback.class);
       org.mockito.Mockito.when(callback.getToolDefinition()).thenReturn(org.springframework.ai.tool.definition.ToolDefinition.builder()
           .name(expected.getKey()).description("t").inputSchema("{\"type\":\"object\"}").build());

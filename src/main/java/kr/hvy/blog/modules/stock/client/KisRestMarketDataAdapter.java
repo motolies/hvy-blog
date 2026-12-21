@@ -2,9 +2,13 @@ package kr.hvy.blog.modules.stock.client;
 
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import kr.hvy.blog.modules.stock.client.dto.KisCreditBalanceResponse;
 import kr.hvy.blog.modules.stock.client.dto.KisDailyChartResponse;
 import kr.hvy.blog.modules.stock.client.dto.KisEtfNavResponse;
@@ -16,8 +20,11 @@ import kr.hvy.blog.modules.stock.client.dto.KisOverseasIndexChartResponse;
 import kr.hvy.blog.modules.stock.client.dto.KisHolidayResponse;
 import kr.hvy.blog.modules.stock.client.dto.KisIndexChartResponse;
 import kr.hvy.blog.modules.stock.client.dto.KisIndexPriceResponse;
+import kr.hvy.blog.modules.stock.client.dto.KisInvestOpinionResponse;
 import kr.hvy.blog.modules.stock.client.dto.KisInvestorDailyResponse;
+import kr.hvy.blog.modules.stock.client.dto.KisLoanTransResponse;
 import kr.hvy.blog.modules.stock.client.dto.KisMarketInvestorResponse;
+import kr.hvy.blog.modules.stock.domain.code.KisErrorCode;
 import kr.hvy.blog.modules.stock.domain.code.MarketType;
 import kr.hvy.blog.modules.stock.client.dto.KisKsdInfoResponse;
 import kr.hvy.blog.modules.stock.client.dto.KisPriceResponse;
@@ -72,6 +79,33 @@ public class KisRestMarketDataAdapter implements KisMarketDataPort {
   public static final String PROGRAM_TRADE_TR_ID = "FHPPG04650201";
   /** 신용잔고 일별추이 화면 분류 코드 (공식 예제 고정값) */
   private static final String CREDIT_SCREEN_CODE = "20476";
+  /**
+   * 국내주식 종목투자의견[국내주식-188]. 경로·TR ID·파라미터 키(FID_*)·화면 코드 16633·응답 배열(output)·연속조회(응답 헤더 tr_cont=M 이면 같은 파라미터에
+   * tr_cont=N 으로 재요청, 승계 키 없음)는 공식 예제로 확인(2026-12-21, 실측 전). 날짜는 예제 호출값과 같은 YYYYMMDD 로 보낸다(설명 칸의 00 접두 표기는 따르지 않음).
+   * https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/invest_opinion/invest_opinion.py
+   */
+  public static final String INVEST_OPINION_PATH = "/uapi/domestic-stock/v1/quotations/invest-opinion";
+  public static final String INVEST_OPINION_TR_ID = "FHKST663300C0";
+  /** 종목투자의견 화면 분류 코드 (공식 예제 고정값) */
+  private static final String INVEST_OPINION_SCREEN_CODE = "16633";
+  /** 종목투자의견 연속조회 페이지 상한 (공식 예제 max_depth 10 의 절반 — 도구 1회 호출이 리미터를 오래 붙잡지 않게 한다) */
+  static final int INVEST_OPINION_MAX_PAGES = 5;
+  /**
+   * 종목별 일별 대차거래추이[국내주식-135]. 경로·TR ID·파라미터 키(MRKT_DIV_CLS_CODE·MKSC_SHRN_ISCD·START_DATE·END_DATE·CTS)·응답 배열(output1)은
+   * 공식 예제로 확인(2026-12-21, 실측 전). 예제는 연속조회 헤더를 쓰지 않고 CTS 도 비워 보내며, 설명은 "1회 최대 100건, start_date·end_date 를 옮겨 다음 조회" 다.
+   * https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/domestic_stock/daily_loan_trans/daily_loan_trans.py
+   */
+  public static final String LOAN_TRANS_PATH = "/uapi/domestic-stock/v1/quotations/daily-loan-trans";
+  public static final String LOAN_TRANS_TR_ID = "HHPST074500C0";
+  /**
+   * 대차거래추이 조회구분: 1 코스피, 2 코스닥, 3 종목(예제 설명). <b>미확인</b> — 예제 호출은 005930 에 1 을 넣었지만 종목 단위 조회라 설명상 3(종목)을 쓴다.
+   * KisLoanTransManualTest 가 1·3 응답을 비교한다.
+   */
+  static final String LOAN_TRANS_DIV_STOCK = "3";
+  /** 대차거래추이 1회 최대 건수 (예제 설명) */
+  static final int LOAN_TRANS_PAGE_SIZE = 100;
+  /** 대차거래추이 기간 이동 조회 상한 (≈ 300 영업일) */
+  static final int LOAN_TRANS_MAX_PAGES = 3;
 
   /** 시장 구분: J 주식(KRX), U 업종 */
   private static final String MARKET_STOCK = "J";
@@ -313,5 +347,128 @@ public class KisRestMarketDataAdapter implements KisMarketDataPort {
     KisProgramTradeResponse body = apiClient.get(PROGRAM_TRADE_PATH, PROGRAM_TRADE_TR_ID, params,
         KisProgramTradeResponse.class, context.withTarget(ticker)).body();
     return body.output() == null ? List.of() : body.output();
+  }
+
+  /**
+   * 국내주식 종목투자의견 [from, to]. tr_cont 연속조회를 최대 {@value #INVEST_OPINION_MAX_PAGES}페이지까지 받고, 같은 페이지가 반복되면 멈춘다.
+   * 자료 없음은 빈 목록이다. 기간 밖·일자 불명 행은 버리고 최신 일자 먼저(같은 일자는 응답 순서) 돌려준다.
+   */
+  @Override
+  public List<KisInvestOpinionResponse.Row> fetchInvestOpinion(String ticker, LocalDate from, LocalDate to, KisCallContext context) {
+    Map<String, String> params = new LinkedHashMap<>();
+    params.put("FID_COND_MRKT_DIV_CODE", MARKET_STOCK);
+    params.put("FID_COND_SCR_DIV_CODE", INVEST_OPINION_SCREEN_CODE);
+    params.put("FID_INPUT_ISCD", ticker);
+    params.put("FID_INPUT_DATE_1", KisValues.format(from));
+    params.put("FID_INPUT_DATE_2", KisValues.format(to));
+    List<KisInvestOpinionResponse.Row> rows = emptyIfNoData("종목투자의견", ticker, () -> {
+      PageResult<KisInvestOpinionResponse> result = trContPaginator.paginate(INVEST_OPINION_PATH, INVEST_OPINION_TR_ID, params,
+          KisInvestOpinionResponse.class, context.withTarget(ticker), INVEST_OPINION_MAX_PAGES, page -> Map.of(),
+          (previous, current) -> Objects.equals(previous.output(), current.output()));
+      if (result.truncated()) {
+        log.warn("종목투자의견 연속조회 잘림(남은 페이지 미수신): ticker={}, pages={}, repeated={}", ticker, result.pageCount(), result.repeated());
+      }
+      List<KisInvestOpinionResponse.Row> collected = new ArrayList<>();
+      for (KisInvestOpinionResponse page : result.pages()) {
+        if (page.output() != null) {
+          collected.addAll(page.output());
+        }
+      }
+      return collected;
+    });
+    return withinPeriod(rows, KisInvestOpinionResponse.Row::tradeDate, from, to);
+  }
+
+  /**
+   * 종목별 일별 대차거래추이 [from, to]. 1회 최대 {@value #LOAN_TRANS_PAGE_SIZE}건이라 꽉 찬 응답이 기간을 다 덮지 못했으면 받은 일자 바깥으로 기간을 옮겨
+   * 다시 부른다(최대 {@value #LOAN_TRANS_MAX_PAGES}회, 기간이 좁으면 1회). 응답 정렬 방향이 미확인이라 과거 쪽 빈 구간을 먼저, 없으면 최근 쪽을 채운다.
+   * 새 일자를 하나도 못 받으면(기간 파라미터 무시 등) 바로 멈춘다. 자료 없음은 빈 목록이고, 같은 일자는 처음 받은 행을 쓰며 최신 일자 먼저 돌려준다.
+   */
+  @Override
+  public List<KisLoanTransResponse.Row> fetchLoanTransDaily(String ticker, LocalDate from, LocalDate to, KisCallContext context) {
+    KisCallContext target = context.withTarget(ticker);
+    Map<LocalDate, KisLoanTransResponse.Row> byDate = new TreeMap<>(Comparator.reverseOrder());
+    LocalDate windowFrom = from;
+    LocalDate windowTo = to;
+    for (int call = 1; call <= LOAN_TRANS_MAX_PAGES; call++) {
+      LocalDate requestFrom = windowFrom;
+      LocalDate requestTo = windowTo;
+      List<KisLoanTransResponse.Row> rows = emptyIfNoData("대차거래추이", ticker,
+          () -> fetchLoanTransWindow(ticker, requestFrom, requestTo, target));
+      int before = byDate.size();
+      LocalDate oldest = null;
+      LocalDate newest = null;
+      for (KisLoanTransResponse.Row row : rows) {
+        LocalDate date = KisValues.date(row.tradeDate());
+        if (date == null) {
+          continue;
+        }
+        oldest = oldest == null || date.isBefore(oldest) ? date : oldest;
+        newest = newest == null || date.isAfter(newest) ? date : newest;
+        if (!date.isBefore(from) && !date.isAfter(to)) {
+          byDate.putIfAbsent(date, row);
+        }
+      }
+      if (rows.size() < LOAN_TRANS_PAGE_SIZE || byDate.size() == before) {
+        break;
+      }
+      if (oldest.isAfter(windowFrom)) {
+        windowTo = oldest.minusDays(1);
+      } else if (newest.isBefore(windowTo)) {
+        windowFrom = newest.plusDays(1);
+      } else {
+        break;
+      }
+      if (call == LOAN_TRANS_MAX_PAGES) {
+        log.warn("대차거래추이 기간 이동 상한 도달(남은 구간 미수신): ticker={}, calls={}, 남은 구간={}~{}", ticker, call, windowFrom, windowTo);
+      }
+    }
+    return new ArrayList<>(byDate.values());
+  }
+
+  /**
+   * 대차거래추이 1회 호출 (연속조회 헤더·CTS 없이 기간만 지정 — 공식 예제와 같다).
+   */
+  private List<KisLoanTransResponse.Row> fetchLoanTransWindow(String ticker, LocalDate from, LocalDate to, KisCallContext context) {
+    Map<String, String> params = new LinkedHashMap<>();
+    params.put("MRKT_DIV_CLS_CODE", LOAN_TRANS_DIV_STOCK);
+    params.put("MKSC_SHRN_ISCD", ticker);
+    params.put("START_DATE", KisValues.format(from));
+    params.put("END_DATE", KisValues.format(to));
+    params.put("CTS", "");
+    KisLoanTransResponse body = apiClient.get(LOAN_TRANS_PATH, LOAN_TRANS_TR_ID, params, KisLoanTransResponse.class, context).body();
+    return body.output1() == null ? List.of() : body.output1();
+  }
+
+  /**
+   * "조회할 자료가 없습니다"(KIER2620) 업무 응답을 빈 목록으로 바꾼다. 종목에 투자의견·대차 자료가 없는 것은 정상이다(주식기본조회 미발견 처리와 같은 관례).
+   * 이 응답도 {@link KisApiClient} 가 이미 실패 테이블에 1행 남긴 뒤다. 그 밖의 오류는 그대로 던진다.
+   */
+  private static <R> List<R> emptyIfNoData(String api, String ticker, Supplier<List<R>> call) {
+    try {
+      return call.get();
+    } catch (KisApiException e) {
+      if (KisErrorCode.isNoData(e.getMsgCd())) {
+        log.debug("{} 자료 없음(빈 결과로 처리): ticker={}", api, ticker);
+        return List.of();
+      }
+      throw e;
+    }
+  }
+
+  /**
+   * 일자가 [from, to] 안인 행만 남겨 최신 일자 먼저 정렬한다(안정 정렬이라 같은 일자는 응답 순서 유지).
+   * 일자를 읽을 수 없는 행은 기준일 이후 값일 수 있어 버린다 — 도구 섀도가 기준일 이후 데이터를 보지 않게 하는 마지막 방어선이다.
+   */
+  private static <R> List<R> withinPeriod(List<R> rows, Function<R, String> dateOf, LocalDate from, LocalDate to) {
+    List<R> kept = new ArrayList<>(rows.size());
+    for (R row : rows) {
+      LocalDate date = KisValues.date(dateOf.apply(row));
+      if (date != null && !date.isBefore(from) && !date.isAfter(to)) {
+        kept.add(row);
+      }
+    }
+    kept.sort(Comparator.comparing((R row) -> KisValues.date(dateOf.apply(row))).reversed());
+    return kept;
   }
 }

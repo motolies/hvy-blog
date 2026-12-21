@@ -9,6 +9,7 @@ import kr.hvy.blog.modules.advisor.application.AdvisorProperties;
 import kr.hvy.blog.modules.advisor.domain.code.AdviceKind;
 import kr.hvy.blog.modules.advisor.domain.code.MetricColumn;
 import kr.hvy.blog.modules.advisor.domain.code.ScreenOp;
+import kr.hvy.blog.modules.advisor.application.service.RegimeIcService;
 import kr.hvy.blog.modules.advisor.application.service.SignalWeightMath;
 import kr.hvy.blog.modules.advisor.repository.jdbc.*;
 import lombok.RequiredArgsConstructor;
@@ -32,10 +33,13 @@ public class McpDataToolkit {
   private final kr.hvy.blog.modules.advisor.application.service.AdvisorKpiService kpi;
   private final WeightSetRepository weightSets;
   private final StockLookupReader lookup;
+  private final RegimeIcService regimeIc;
 
   /** screenStocks 필터 수 상한·종목 수 상한 */
   static final int SCREEN_MAX_FILTERS = 5;
   static final int SCREEN_MAX = 50;
+  /** signalIc groupBy=regime 의 window 상한(IC 기준일 수, 약 10년) */
+  static final int REGIME_MAX_WINDOW = 2500;
 
   /** screenStocks 필터 인자: column 은 metricTopN 과 같은 허용 컬럼, op 는 GTE|GT|LTE|LT(또는 >= > <= <), value 는 컬럼 단위 그대로 */
   public record ScreenFilterArg(
@@ -131,8 +135,11 @@ public class McpDataToolkit {
       @ToolParam(required = false) Integer limit, @ToolParam(required = false) String cursor) {
     return reader.series(false, type, code, from, to, source, limit, cursor);
   }
-  @Tool(description = "저장된 advice 목록. kind 기본 DAILY, variant 기본 LIVE. 기간 기본 최근 90일. limit 기본 50 최대 250, 날짜·고유키 순 페이지. "
-      + "기본 summary=true 는 헤더 컬럼만(+pick_count, 0=관망)이고 summary=false 는 32컬럼 전체(trend/outlook/regime/guard/diff JSON 포함, 1건 ≈10KB). 상세는 adviceDetail.")
+  @Tool(description = "저장된 advice 목록. kind 기본 DAILY, variant 기본 LIVE(그 밖 QUANT_TOPN·QUANT_TOPN_BROAD·LLM_NOMEM·LLM_NONEWS·LLM_TOOLS). 기간 기본 최근 90일. "
+      + "limit 기본 50 최대 250, 날짜·고유키 순 페이지. "
+      + "기본 summary=true 는 헤더 컬럼만(+pick_count, 0=관망)이고 summary=false 는 32컬럼 전체(trend/outlook/regime/guard/diff JSON 포함, 1건 ≈10KB). 상세는 adviceDetail. "
+      + "LLM_TOOLS(2026-12-21~, 도구 제외 판단 섀도)의 픽은 남긴 후보 전부이고 뺀 후보는 diff_json.drop 이다. "
+      + "LIVE guard_json.evidence 는 근거 비율(기록 전용), guard_json.incomplete 가 있으면 빈 판단이라 관망으로 바꾼 날이다(2026-12-21~).")
   public Map<String, Object> listAdvices(@ToolParam(required = false) String from, @ToolParam(required = false) String to,
       @ToolParam(required = false) String kind, @ToolParam(required = false) String variant,
       @ToolParam(required = false) Integer limit, @ToolParam(required = false) String cursor,
@@ -145,7 +152,8 @@ public class McpDataToolkit {
     return new McpAdviceDetail(McpAdviceHeader.from(header), advices.candidates(adviceId), advices.picks(adviceId), scores.candidateScores(adviceId),
         scores.callScores(adviceId), intraday.findByAdvice(adviceId), morning.findByAdvice(adviceId).orElse(null), notes.findByAdvice(adviceId));
   }
-  @Tool(description = "advice ID의 채점. horizon 생략 시 그 판단 종류의 설정 호라이즌. 비어 있으면 미채점.")
+  @Tool(description = "advice ID의 채점. horizon 생략 시 그 판단 종류의 설정 호라이즌. 비어 있으면 미채점. "
+      + "candidateScores 의 benchEqRet·excessEqRet 는 KOSPI200 구성 종목 중앙값(동일가중 벤치) 대비로 2026-12-21~ 채점분만 있고 그 전 행은 null 이다.")
   public Map<String, Object> adviceScores(long adviceId, @ToolParam(required = false) Integer horizon) {
     var header = advices.findById(adviceId).orElseThrow(() -> new NoSuchElementException("판단이 없습니다"));
     int h = horizon == null ? properties.horizonOf(header.adviceKind()).orElseThrow(() -> new IllegalArgumentException("설정에 없는 호라이즌")) : requireHorizon(horizon);
@@ -153,16 +161,43 @@ public class McpDataToolkit {
         "candidateScores", scores.candidateScores(adviceId).stream().filter(r -> r.horizonDays() == h).toList(),
         "callScores", scores.callScores(adviceId).stream().filter(r -> r.horizonDays() == h).toList());
   }
-  @Tool(description = "시그널 IC 통계. 기존 호라이즌별 ic-window 및 n_eff 계산. asOf 이하 거래일 window(기본 설정, 최대 250).")
+  @Tool(description = "시그널 IC 통계. 기존 호라이즌별 ic-window 및 n_eff 계산. asOf 이하 거래일 window(기본 설정, 최대 250). "
+      + "groupBy=regime 이면 기준일 국면(KOSPI 규칙 추세 BULL/SIDEWAYS/BEAR × 변동성 LOW/NORMAL/HIGH, 판정 불가 UNKNOWN)별 IC 평균·se·t·일수다(측정 전용, 점수에 반영 안 함): "
+      + "regimeIc.byRegime(추세×변동성)·byTrend(추세만, vol=ALL)·overall(전체)과 칸별 기준일 수·에피소드 수(regimeDays·trendDays). "
+      + "기간은 asOf 이하 IC 기준일 전체(ic.backfill-from 부터)이고 window 를 주면 최근 window 개(최대 2500). "
+      + "국면 칸은 표본이 작다 — nEff(=IC일수/호라이즌)가 minNEff 보다 작거나 에피소드가 적은 칸을 인용할 때는 그 nEff·에피소드 수와 표본이 작다는 사실을 함께 말할 것.")
   public Map<String, Object> signalIc(@ToolParam(required = false) String asOf, @ToolParam(required = false) Integer horizon,
-      @ToolParam(required = false) Integer window) {
+      @ToolParam(required = false) Integer window,
+      @ToolParam(required = false, description = "생략하면 기존 창 통계, regime 이면 국면별 IC") String groupBy) {
     int h = horizon == null ? properties.getHorizonDays() : requireHorizon(horizon);
+    if (groupBy != null && !groupBy.isBlank()) {
+      return signalIcByRegime(asOf, h, window, groupBy);
+    }
     int w = window == null ? properties.icWindowDays(h) : Math.max(5, Math.min(250, window));
     return Map.of("requestedAsOf", McpReadService.end(asOf).toString(), "horizonDays", h, "window", w,
         "statistics", SignalWeightMath.aggregate(ic.window(h, McpReadService.end(asOf), w), h));
   }
+
+  /**
+   * signalIc 의 국면별 응답. 기간 끝은 asOf, 시작은 window 가 없으면 ic.backfill-from(IC 이력 전체), 있으면 asOf 이하 최근 window 개 IC 기준일의 첫날.
+   */
+  private Map<String, Object> signalIcByRegime(String asOf, int h, Integer window, String groupBy) {
+    if (!groupBy.trim().equalsIgnoreCase("regime")) {
+      throw new IllegalArgumentException("groupBy 는 regime 만 지원합니다: " + groupBy);
+    }
+    java.time.LocalDate to = McpReadService.end(asOf);
+    Integer w = window == null ? null : Math.max(5, Math.min(REGIME_MAX_WINDOW, window));
+    java.time.LocalDate from = w == null ? java.time.LocalDate.parse(properties.getIc().getBackfillFrom()) : regimeIc.windowStart(h, to, w).orElse(to);
+    Map<String, Object> m = new LinkedHashMap<>();
+    m.put("requestedAsOf", to.toString());
+    m.put("groupBy", "regime");
+    if (w != null) m.put("window", w);
+    m.put("regimeIc", regimeIc.report(h, from, to));
+    return m;
+  }
   @Tool(description = "호라이즌별 가중치 세트와 시그널 가중치 이력. 기간 필터는 as_of(IC 창 마지막 실현 기준일, 생성일 아님 — 생성 시각은 created_at) 기준 최근 90일, "
-      + "limit 50 최대 250.")
+      + "limit 50 최대 250. 2026-12-21~ 세트는 주간 배수 변동 상한(advisor.ic.max-multiplier-step)에 걸린 시그널 note 끝에 "
+      + "'| 주간 변동 상한 ±0.25: 목표 m … → … (직전 …)' 가 붙는다.")
   public Map<String, Object> adviceWeights(@ToolParam(required = false) String from, @ToolParam(required = false) String to,
       @ToolParam(required = false) Integer horizon, @ToolParam(required = false) Integer limit, @ToolParam(required = false) String cursor) {
     return reader.weights(from, to, horizon == null ? properties.getHorizonDays() : requireHorizon(horizon), limit, cursor);

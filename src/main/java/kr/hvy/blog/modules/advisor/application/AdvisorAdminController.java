@@ -17,6 +17,7 @@ import kr.hvy.blog.modules.advisor.application.service.AdvisorOrchestrator;
 import kr.hvy.blog.modules.advisor.application.service.AdvisorRequestException;
 import kr.hvy.blog.modules.advisor.application.service.AdvisorRunService;
 import kr.hvy.blog.modules.advisor.application.service.IcBackfillJob;
+import kr.hvy.blog.modules.advisor.application.service.RegimeIcService;
 import kr.hvy.blog.modules.advisor.application.service.SignalWeightMath;
 import kr.hvy.blog.modules.advisor.domain.code.AdviceKind;
 import kr.hvy.blog.modules.advisor.domain.code.AdviceVariant;
@@ -86,6 +87,7 @@ public class AdvisorAdminController {
   private final AdvisorKpiService kpi;
   private final WeightSetRepository weightSets;
   private final SignalIcWriter icWriter;
+  private final RegimeIcService regimeIc;
   private final LessonRepository lessons;
   private final AdvisorProperties properties;
   private final ChatWriter chatWriter;
@@ -176,13 +178,20 @@ public class AdvisorAdminController {
   }
 
   /**
-   * 재현용 입력·출력 원문 (LIVE + 있으면 LLM_NOMEM).
+   * 프롬프트 스냅샷(tb_advisor_prompt_input)을 남기는 변형 — LIVE 와 LLM 섀도(LLM_NOMEM·LLM_NONEWS·LLM_TOOLS). QUANT 섀도는 LLM 이 없어 행이 없다.
+   */
+  static final List<AdviceVariant> PROMPT_VARIANTS =
+      List.of(AdviceVariant.LIVE, AdviceVariant.LLM_NOMEM, AdviceVariant.LLM_NONEWS, AdviceVariant.LLM_TOOLS);
+
+  /**
+   * 재현용 입력·출력 원문. 판단 run 의 {@link #PROMPT_VARIANTS} 중 스냅샷이 있는 변형만 변형 코드를 키로 싣는다(없는 변형은 키가 없다).
+   * LLM_NONEWS·LLM_TOOLS 는 2026-12-21 추가 — 기존 키(LIVE·LLM_NOMEM)는 그대로라 응답을 읽는 쪽은 바뀌지 않는다.
    */
   @GetMapping("/advices/{adviceId}/prompt")
   public Map<String, PromptInputRow> prompt(@PathVariable long adviceId) {
     AdviceHeader header = adviceWriter.findById(adviceId).orElseThrow(() -> new NoSuchElementException("판단을 찾을 수 없습니다: " + adviceId));
     Map<String, PromptInputRow> result = new LinkedHashMap<>();
-    for (AdviceVariant variant : List.of(AdviceVariant.LIVE, AdviceVariant.LLM_NOMEM)) {
+    for (AdviceVariant variant : PROMPT_VARIANTS) {
       Optional<PromptInputRow> row = promptInputs.find(header.runId(), variant);
       row.ifPresent(r -> result.put(variant.getCode(), r));
     }
@@ -250,6 +259,23 @@ public class AdvisorAdminController {
     int days = window == null ? properties.icWindowDays(h) : Math.max(5, window);
     List<SignalIcRow> rows = icWriter.window(h, end, days);
     return SignalWeightMath.aggregate(rows, h);
+  }
+
+  /**
+   * 국면별 시그널 IC (2026-12-21, 측정 전용 — 점수에 반영하지 않는다): 기준일 [from, to] 의 일별 IC 를 국면 기준 지수(KOSPI)의 규칙 추세 × 변동성 라벨로
+   * 묶은 평균·se·t·일수. 기간 기본은 [ic.backfill-from, 오늘], 호라이즌 기본은 DAILY 결정 호라이즌. 국면 9칸은 칸당 n_eff 가 작으니 byTrend·minNEff 와 함께 읽는다.
+   */
+  @GetMapping("/scores/ic/by-regime")
+  public RegimeIcService.RegimeIcReport icByRegime(@RequestParam(required = false) Integer horizon,
+      @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate from,
+      @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate to) {
+    int h = requireIcHorizon(horizon);
+    LocalDate end = to == null ? MarketClock.today() : to;
+    LocalDate start = from == null ? LocalDate.parse(properties.getIc().getBackfillFrom()) : from;
+    if (start.isAfter(end)) {
+      throw new AdvisorRequestException("from 이 to 보다 늦습니다: " + start + " > " + end);
+    }
+    return regimeIc.report(h, start, end);
   }
 
   // ========== 가중치 ==========

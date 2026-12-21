@@ -33,10 +33,13 @@ public class McpConfig {
       "stockMaster", "stockSeries", "stockFinancials", "stockCorporateActions", "stockSectors", "marketSeries",
       "listAdvices", "adviceDetail", "adviceScores", "signalIc", "adviceWeights", "adviceLessons", "adviceNotes",
       "advicePerformance", "morningPerformanceComparison", "activeAdviceWeights", "dataGuide", "screenStocks");
-  /** 도구별 statement_timeout(ms). 기본 5s. screeningTop 실시간 경로(그날 판단이 없거나 live=true)는 스크리닝 CTE 가 수 초라 15s (2026-10-16, P1-7) */
-  static final Map<String, Integer> STATEMENT_TIMEOUT_MS = Map.of("screeningTop", 15_000);
+  /**
+   * 도구별 statement_timeout(ms). 기본 5s. screeningTop 실시간 경로(그날 판단이 없거나 live=true)는 스크리닝 CTE 가 수 초라 15s (2026-10-16, P1-7).
+   * signalIc 도 15s (2026-12-21) — groupBy=regime 은 IC 이력 전체 기간에 추세 라벨 전체 이력과 기준일마다 5년 변동성 창을 계산해 5s 를 넘을 수 있다(운영 소요 미측정).
+   */
+  static final Map<String, Integer> STATEMENT_TIMEOUT_MS = Map.of("screeningTop", 15_000, "signalIc", 15_000);
   /** 도구별 트랜잭션 타임아웃(s). 기본 10s. statement_timeout 보다 길어야 DB 쪽 57014 가 먼저 나와 "timeout" 으로 분류된다 */
-  static final Map<String, Integer> TRANSACTION_TIMEOUT_S = Map.of("screeningTop", 20);
+  static final Map<String, Integer> TRANSACTION_TIMEOUT_S = Map.of("screeningTop", 20, "signalIc", 20);
 
   @Bean
   List<McpStatelessServerFeatures.SyncToolSpecification> mcpTools(StockToolkit stock, MarketToolkit market,
@@ -206,8 +209,13 @@ public class McpConfig {
       morningCheck detail.usClosed=true 는 판단 기준일 날짜의 미국 새 세션이 없었다(usDate < 기준일, 미국 휴장)는 뜻이며 "미국 장 마감" 이 아닙니다. MORNING diff_json.usClosed 는 미국 데이터 결측도 포함합니다.
       intradayChecks agreement 는 2026-10-16부터 지수 대비 초과가 양인 픽 비율(agreementBasis EXCESS, 픽 JSON agreeBasis OPEN|PREV_CLOSE), 그 전 행은 전일 대비 상승 픽 비율(ABSOLUTE)입니다. 지수 방향 적중은 comment·index_json 에 따로 있습니다.
       adviceScores 기본 호라이즌은 advisor.horizons의 해당 판단 종류. signalIc는 기존 IC 창 및 n_eff=IC일수/호라이즌 계산(RS_INDEX 는 2026-10-16 계산 대상에서 빠짐).
+      signalIc groupBy=regime(2026-12-21~)은 KOSPI 규칙 추세×변동성 국면별 IC(측정 전용, 점수에 반영 안 함)입니다. 변동성 라벨은 일괄 근사이고 칸마다 표본이 작으니 nEff·에피소드 수가 작은 칸을 인용할 때는 그 값과 표본이 작다는 사실을 함께 말하세요.
       adviceWeights·activeAdviceWeights 의 as_of 는 생성일이 아니라 IC 창의 마지막 실현 기준일(d+h 수익률 확정)이고 생성 시각은 created_at(createdAt)입니다. 2026-10-16 이후 세트: 배수 하한 0(음의 IC 는 가중치 0, 부호 반전 없음), IC 로 검증된 시그널끼리만 재정규화하고 VALUE_RANK·IC 없음은 사전 가중치 고정, RS_INDEX 비활성(KOSPI 단일 유니버스에서 MOM_20D 와 순위 동일). 그 전 세트는 하한 0.5·활성 전체 재정규화.
+      2026-12-21~ 세트는 주간 배수 변동 상한(advisor.ic.max-multiplier-step, 기본 ±0.25 미검증 초기값)이 걸린 시그널 행 note 끝에 "| 주간 변동 상한 ±0.25: 목표 m … → … (직전 …)" 가, 세트 reason 에 걸린 시그널 수·코드가 붙습니다(BACKFILL 세트·다른 호라이즌 세트에서 출발한 첫 학습은 상한 없음).
       screeningTop source=STORED 는 그날 판단이 쓴 세트(weightSetId)의 후보, 현재 세트와 다르면 activeWeightSetId 가 함께 옵니다. 현재 세트 순위는 live=true. performanceSummary variants[].byWeightSet 은 기간 안에 세트가 섞였을 때 세트별 픽 KPI 입니다.
+      performanceSummary meanExcessEq·hitRateEq·eqPicks 와 후보 채점 benchEqRet·excessEqRet 는 KOSPI200 구성 종목 중앙값(동일가중 벤치) 대비입니다 — 2026-12-21~ 채점분만 있고 그 전은 null(eqPicks 가 picks 보다 작으면 일부 픽만의 값).
+      변형 LLM_TOOLS(2026-12-21~)는 도구를 쓰는 LLM 의 제외 판단 섀도입니다: 픽 = 남긴 후보 전부(LONG·확신 0.55), 뺀 후보는 diff_json.drop[{ticker, reason, evidence}], 국면 방향 콜·근거·섹터는 null. valueAdd(픽 − 후보군)가 곧 "제외 효과"이고, 같은 날 후보끼리는 독립이 아니므로 일 단위로 읽으세요.
+      LIVE guard_json.evidence {ratio, validated, zeroed, weightSetId} 는 근거 비율(IC 로 검증된 활성 시그널의 Σ(base×multiplier)/Σbase, 기록 전용 — 픽을 바꾸지 않음)입니다. guard_json.incomplete {attempts, reasons}·abstain=true 는 빈 판단(요약·근거·논거·리스크 누락)이 재요청 뒤에도 남아 관망으로 바꾼 날이며 kospiDir·kosdaqDir 가 null 입니다. 재요청으로 회복한 날은 run 메타 judgeRetry 에만 남습니다(MCP 미제공).
       regime themes[].basis=EQ(2026-10-16~, advice-v11)면 strength 는 동일가중 벤치(KOSPI200 전 구성 종목 중앙값) 대비 rsEq20/rsEq60 기준, basis 가 없으면 KOSPI 대비 rs20/rs60 기준입니다. name 은 설정 매핑입니다.
       2026-10-16 배포 전에 만든 판단(advice_id ≤ 78)의 후보 features 는 수정 전 값입니다: 대형주 marketCap 9.223372036854775E12 포화, rsIdx20d = 지수 20일 수익률(전 후보 동일), FOREIGN_FLOW·INST_FLOW raw 0.0(수급이 백만원이던 시기), SECTOR_STRENGTH '0000' 미분류 묶음. 수치 비교에 쓰지 마세요.
       data_as_of_json.flowProvisional 은 2026-10-16부터 계산값(뒤 DAILY 가 시장 수급을 다시 받았으면 false)이고 그 전 행은 항상 true 였습니다.

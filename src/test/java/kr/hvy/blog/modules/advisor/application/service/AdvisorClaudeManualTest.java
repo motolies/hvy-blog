@@ -163,4 +163,57 @@ class AdvisorClaudeManualTest {
     assertThat(text).isNotBlank().contains("71");
     assertThat(LlmResponses.provider(response)).isEqualTo(LlmProvider.CLAUDE);
   }
+
+  /** 도구 판단(LLM_TOOLS)의 marketStats 와 같은 모양의 가짜 일괄 조회 도구 — 000660 만 공매도가 급증한 값을 돌려준다 */
+  static class FakeStatsToolkit {
+
+    final List<List<String>> invocations = new ArrayList<>();
+
+    @Tool(name = "marketStats", description = "후보 종목들의 최근 5거래일 공매도 비중(%)과 그 평균을 종목별로 돌려준다")
+    public Map<String, Object> marketStats(@ToolParam(description = "후보 종목코드 배열") List<String> tickers) {
+      invocations.add(tickers);
+      return Map.of("items", tickers.stream().map(t -> Map.<String, Object>of("ticker", t, "shortSaleRatioPct", "000660".equals(t) ? 14.2 : 1.1,
+          "shortSaleRatioAvgPct", "000660".equals(t) ? 9.8 : 1.0)).toList(), "note", "…Pct 는 %");
+    }
+  }
+
+  /**
+   * 도구 + 구조화 출력 결합(2026-12-21, LLM_TOOLS 섀도) — 목 서버 테스트(ClaudeMessagesChatModelTest)는 요청 모양만 본다. 여기서는 실제 서버가
+   * tools·output_config.format·자동 캐싱·thinking 을 한 요청에서 받아들이는지, tool_use 라운드 뒤 최종 답이 스키마 JSON 으로 오는지 본다.
+   * 운영 도구 판단 조립(AdvisorAiConfig.judgeToolsClaudeChatModel: judge 모델·max_tokens·effort, 자동 캐싱, 강제 마무리 = max-calls)과 같다.
+   */
+  @Test
+  @DisplayName("실제 모델: 도구 + output_config.format(ToolVetoResponse) 결합 요청이 400 없이 돌고 최종 답이 스키마 JSON 이다")
+  void realToolsWithStructuredOutput() {
+    AdvisorProperties properties = new AdvisorProperties(new MockEnvironment());
+    AdvisorProperties.Claude claude = properties.getClaude();
+    int maxCalls = properties.getShadow().getTools().getMaxCalls();
+    ClaudeMessagesChatModel chatModel = new ClaudeMessagesChatModel(client,
+        new ClaudeModelSettings(model, claude.getJudgeMaxTokens(), claude.getJudgeEffort(), true, maxCalls));
+    ToolCallingManager manager = ToolCallingManager.builder().maxCallsPerTool(properties.getShadow().getTools().getMaxCallsPerTool() * 2)
+        .maxTotalToolCalls(maxCalls * 2).onLimitExceeded(ToolCallLimitBehavior.RETURN_ERROR_RESPONSE).build();
+    ChatClient chatClient = ChatClient.builder(chatModel, ObservationRegistry.NOOP, null, null,
+        ToolCallingAdvisor.builder().toolCallingManager(manager).conversationHistoryEnabled(true)).build();
+    MarketJudgeClient judge = new MarketJudgeClient(chatClient, model);
+    FakeStatsToolkit toolkit = new FakeStatsToolkit();
+    List<String> tickers = List.of("005930", "000660", "035420");
+    String schema = ToolVetoSchemaFactory.schemaJson(tickers, List.of("marketStats"));
+
+    long started = System.currentTimeMillis();
+    MarketJudgeClient.ToolsResult<kr.hvy.blog.modules.advisor.client.llm.ToolVetoResponse> result = judge.callWithTools(new PromptResources().toolsSystem(),
+        "{\"asOf\":\"2026-12-18\",\"horizonDays\":5,\"candidates\":{\"columns\":[\"tkr\",\"name\"],\"rows\":[[\"005930\",\"삼성전자\"],[\"000660\",\"SK하이닉스\"],"
+            + "[\"035420\",\"NAVER\"]]}}",
+        schema, kr.hvy.blog.modules.advisor.client.llm.ToolVetoResponse.class, List.of(org.springframework.ai.support.ToolCallbacks.from(toolkit)),
+        Map.of("k", "v"), java.time.Instant.now().plusSeconds(240));
+    long elapsedSeconds = (System.currentTimeMillis() - started) / 1000;
+
+    System.out.println("=== 응답 ===\n" + result.result().rawText());
+    System.out.println("=== " + elapsedSeconds + "초, rounds=" + result.rounds() + ", toolCalls=" + result.toolCalls() + ", 도구 인자 " + toolkit.invocations
+        + ", usage in/out/reasoning/cached: " + result.result().usage().getPromptTokens() + "/" + result.result().usage().getCompletionTokens() + "/"
+        + result.result().reasoningTokens() + "/" + result.result().cachedTokens() + ", " + result.result().options());
+    assertThat(result.result().provider()).isEqualTo(LlmProvider.CLAUDE);
+    assertThat(result.result().value()).as("최종 답이 스키마 JSON 으로 파싱됐다").isNotNull();
+    assertThat(result.result().value().vetoes()).allMatch(v -> tickers.contains(v.ticker()));
+    assertThat(toolkit.invocations).as("도구를 불렀다 = tool_use 라운드 뒤 최종 JSON").isNotEmpty();
+  }
 }

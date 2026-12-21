@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import kr.hvy.blog.modules.advisor.application.AdvisorProperties;
 import kr.hvy.blog.modules.advisor.application.slack.DailyAdviceMessage;
@@ -53,6 +54,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  * 게이트 → 채점·IC 증분(격리) → 시장 특징(합성 국면·테마 포함) → 스크리닝(활성 가중치, 픽 유니버스) → QUANT_TOPN·QUANT_TOPN_BROAD 섀도 저장 → 프롬프트(실적 블록·교훈은 표본 게이트 뒤,
  * recentOutcomes 확정 빈도표는 확정 노트 게이트 뒤 — 격리) → LLM 판단(strict 스키마) → 가드(정책 표 한도) → LIVE 저장(regime_json)(memory_json)·입력 스냅샷 → Slack 발행 →
  * (메모리가 하나라도 실렸고 nomem-weeks 창 안이면) LLM_NOMEM 섀도 → (뉴스가 실렸고 nonews-weeks 창 안이면) LLM_NONEWS 섀도
+ * → (도구 섀도가 켜졌고 기준일이 오늘이면) LLM_TOOLS 섀도(ToolShadowRunner)
  * </pre>
  * 스크리닝·판단·저장은 실패하면 잡 전체가 FAILED(부분 추천 금지). 채점·노트·섀도·발행 실패는 격리되어 PARTIAL 로 남는다.
  * 매수 전용(advice-v9·advice-h20-v2, 2026-09-27): 가드 뒤 0픽은 관망이며 픽 0행 헤더로 저장·발행한다(FAILED 아님, 메타 abstain=true).
@@ -72,8 +74,15 @@ public class AdviseJob implements AdvisorJob {
   static final String ADHOC_SKIP = "수시 판단(ADHOC)은 학습·평가 루프 밖";
   /** 주간 20거래일 판단(H20)이 건너뛰는 단계의 사유 — 입력은 추세·섹터·테마·국면만, 섀도는 규칙형 QUANT_TOPN 1개 */
   static final String H20_SKIP = "H20 은 추세·섹터·테마·국면 입력만(뉴스·메모리 없음) — 채점·IC 는 DAILY ADVISE 몫, 섀도는 QUANT_TOPN 만";
-  /** LLM 섀도를 LIVE 와 공급자가 달라 저장하지 않았을 때 남기는 메타 키 접두 — 뒤에 ".{variant}" 가 붙고 값은 {live, shadow, fallbackReason?} */
-  static final String SHADOW_PROVIDER_MISMATCH = "shadowProviderMismatch";
+  /**
+   * LLM 섀도를 LIVE 와 공급자가 달라 저장하지 않았을 때 남기는 메타 키 접두 — 뒤에 ".{variant}" 가 붙고 값은 {live, shadow, fallbackReason?}.
+   * 다른 패키지의 섀도 구현(ToolShadowRunner)도 같은 키를 쓰도록 공개한다
+   */
+  public static final String SHADOW_PROVIDER_MISMATCH = "shadowProviderMismatch";
+  /** 도구 섀도 단계 이름 */
+  static final String SHADOW_TOOLS = "SHADOW_TOOLS";
+  /** 근거 비율을 남기는 run 메타·guard_json 키 — 값은 {ratio, validated, zeroed, weightSetId} (EvidenceRatio, 기록 전용) */
+  static final String EVIDENCE = "evidence";
   /** LLM 섀도가 빈 판단이라 저장하지 않았을 때 남기는 메타 키 접두 — 뒤에 ".{variant}" 가 붙고 값은 불완전 사유 목록(AdviceCompleteness) */
   static final String SHADOW_INCOMPLETE = "shadowIncomplete";
   /** 빈 판단을 다시 물었을 때 남기는 run 메타 키 — 값은 {attempts, reasons(첫 시도 사유), firstRaw(첫 응답 원문, 절단)} */
@@ -105,6 +114,8 @@ public class AdviseJob implements AdvisorJob {
   private final ObjectProvider<NewsFeatureService> newsFeatures;
   /** 12:00 노트의 T+5 확정 빈도표(note-v1) */
   private final RecentOutcomesService recentOutcomes;
+  /** 도구 섀도(LLM_TOOLS, 2026-12-21) 실행기. 빈이 없으면 SHADOW_TOOLS 단계를 건너뛴다 */
+  private final ObjectProvider<ToolShadowRunner> toolShadowRunner;
   /** SAVE 단계(LIVE 헤더·후보·픽·입력 스냅샷·교훈 카운트)를 한 트랜잭션으로 묶는다 */
   private final TransactionTemplate transactionTemplate;
 
@@ -131,7 +142,7 @@ public class AdviseJob implements AdvisorJob {
       CandidateScreeningService screening, WeightSetRepository weightSets, AdvicePromptBuilder promptBuilder, PromptResources prompts,
       @Qualifier(MarketJudgeClient.JUDGE_BEAN) MarketJudgeClient judge, AdviceWriter adviceWriter, PromptInputWriter promptInputs,
       LessonRepository lessons, AdvisorNotifier notifier, ObjectProvider<ScoreHook> scoreHook, ObjectProvider<NewsFeatureService> newsFeatures,
-      RecentOutcomesService recentOutcomes, PlatformTransactionManager transactionManager) {
+      RecentOutcomesService recentOutcomes, ObjectProvider<ToolShadowRunner> toolShadowRunner, PlatformTransactionManager transactionManager) {
     this.properties = properties;
     this.gate = gate;
     this.icService = icService;
@@ -150,6 +161,7 @@ public class AdviseJob implements AdvisorJob {
     this.scoreHook = scoreHook;
     this.newsFeatures = newsFeatures;
     this.recentOutcomes = recentOutcomes;
+    this.toolShadowRunner = toolShadowRunner;
     this.transactionTemplate = new TransactionTemplate(transactionManager);
   }
 
@@ -268,6 +280,11 @@ public class AdviseJob implements AdvisorJob {
     execution.putMetadata("candidates", result.candidates().size());
     execution.putMetadata("weightSetId", result.weightSetId());
     WeightSet weightSet = weightSets.find(result.weightSetId()).orElseThrow();
+    // 근거 비율(2026-12-21, 기록 전용): IC 로 검증된 활성 시그널이 사전 가중치 대비 얼마나 살아남았나. run 메타·LIVE guard_json·Slack 에 남기고 픽은 바꾸지 않는다
+    // (advisor.gate.evidence-min 은 아직 어떤 분기에도 쓰지 않는다)
+    EvidenceRatio evidence = EvidenceRatio.of(weightSet);
+    Map<String, Object> evidenceJson = evidence.toJson(weightSet.weightSetId());
+    execution.putMetadata(EVIDENCE, evidenceJson);
 
     // ③ 정량 top-N 섀도 (LLM 없음) — 격리
     if (plan.quantShadow()) {
@@ -344,7 +361,9 @@ public class AdviseJob implements AdvisorJob {
         response -> guard.validate(response, included, sectorContext, trendCodes, news, market.policy(), plan.bounds()));
     MarketJudgeClient.JudgeResult jr = judged.jr();
     AdviceGuard.Result guarded = judged.guarded();
-    execution.putMetadata("guard", guarded.stats());
+    // guard_json = 가드 stats + 근거 비율(evidence). 관망 전환(judgeWithRetry) 결과에도 붙고, run 메타 guard 와 헤더 guard_json 이 같은 값이다
+    Map<String, Object> guardJson = withEvidence(guarded.stats(), evidenceJson);
+    execution.putMetadata("guard", guardJson);
     if (market.regime() != null) {
       execution.putMetadata("regime", market.regime().labelText());
     }
@@ -367,7 +386,7 @@ public class AdviseJob implements AdvisorJob {
         .dataAsOf(market.dataAsOf()).entryDate(market.entryDate()).exitDate(market.exitDate()).newsIds(payload.newsIds())
         .promptVersion(promptVersion).model(jr.model()).systemFingerprint(jr.responseId())
         .weightSetId(result.weightSetId()).activeLessonIds(activeLessons.stream().map(LessonRow::lessonId).toList())
-        .dataQuality(decision.quality()).guard(guarded.stats()).memoryJson(memoryJson).regime(market.regime())
+        .dataQuality(decision.quality()).guard(guardJson).memoryJson(memoryJson).regime(market.regime())
         .build();
     final long[] adviceId = new long[1];
     // 헤더·후보·픽·입력 스냅샷·교훈 카운트를 한 트랜잭션으로 — 중간 실패 시 헤더만 남아 재실행이 "이미 판단 있음" 으로 막히던 결함(writer 는 전부 REQUIRED 라 합류한다).
@@ -398,6 +417,7 @@ public class AdviseJob implements AdvisorJob {
           .promptTokens(execution.promptTokens()).completionTokens(execution.completionTokens())
           .costText(execution.costUsd().signum() > 0 ? "$" + execution.costUsd().setScale(4, java.math.RoundingMode.HALF_UP) : null)
           .degraded(decision.quality() != kr.hvy.blog.modules.advisor.domain.code.DataQuality.OK)
+          .evidence(evidence)
           .build();
       if (notifier.publish(message)) {
         adviceWriter.markPublished(adviceId[0], Instant.now());
@@ -412,6 +432,7 @@ public class AdviseJob implements AdvisorJob {
     if (!plan.learningLoop()) {
       steps.skip("SHADOW_NOMEM", plan.skipReason());
       steps.skip("SHADOW_NONEWS", plan.skipReason());
+      steps.skip(SHADOW_TOOLS, plan.skipReason());
       return;
     }
     if (memoryInjected && nomemShadowOpen(baseDate)) {
@@ -426,6 +447,42 @@ public class AdviseJob implements AdvisorJob {
     } else {
       steps.skip("SHADOW_NONEWS", news == null ? "뉴스 없음" : "뉴스 섀도 기간 종료");
     }
+    // ⑩ 도구 섀도(LLM_TOOLS, 2026-12-21) — 격리. LIVE 와 같은 입력·후보에서 도구로 "뺄 종목" 만 판단한다(ToolShadowRunner)
+    runToolShadow(execution, steps, () -> new ToolShadowInput(baseDate, kind, plan.horizonDays(), payload, included, market, weightSet,
+        decision.quality(), jr.provider(), adviceId[0]));
+  }
+
+  /**
+   * 도구 섀도 단계(SHADOW_TOOLS). 꺼져 있거나(advisor.shadow.tools.enabled), 기준일이 오늘(KST)이 아니거나(도구가 돌려줄 KIS 시점값을 과거로 되돌릴 수 없다 —
+   * 수동 재실행), 구현 빈이 없으면 사유를 남기고 건너뛴다. 그 밖에는 격리 단계로 돌린다 — 실패해도 LIVE 는 이미 저장·발행됐고 run 만 PARTIAL 이 된다.
+   * 학습 루프가 아닌 종류(ADHOC·H20)는 호출 전에 걸러진다.
+   *
+   * @param input 단계를 실제로 돌릴 때만 만드는 입력
+   */
+  void runToolShadow(AdvisorExecution execution, AdvisorSteps steps, Supplier<ToolShadowInput> input) {
+    if (!properties.getShadow().getTools().isEnabled()) {
+      steps.skip(SHADOW_TOOLS, "도구 섀도 꺼짐");
+      return;
+    }
+    if (!MarketClock.today().equals(execution.baseDate())) {
+      steps.skip(SHADOW_TOOLS, "과거 기준일 — 도구 시점값 재현 불가");
+      return;
+    }
+    ToolShadowRunner runner = toolShadowRunner.getIfAvailable();
+    if (runner == null) {
+      steps.skip(SHADOW_TOOLS, "도구 섀도 구현 없음");
+      return;
+    }
+    steps.run(SHADOW_TOOLS, () -> runner.run(execution, input.get()));
+  }
+
+  /**
+   * LIVE guard_json(= run 메타 guard)에 근거 비율을 더한 사본. 가드 stats 는 불변일 수 있으므로(관망 전환 결과 포함) 원본은 건드리지 않는다.
+   */
+  static Map<String, Object> withEvidence(Map<String, Object> stats, Map<String, Object> evidence) {
+    Map<String, Object> guardJson = stats == null ? new LinkedHashMap<>() : new LinkedHashMap<>(stats);
+    guardJson.put(EVIDENCE, evidence);
+    return guardJson;
   }
 
   /**

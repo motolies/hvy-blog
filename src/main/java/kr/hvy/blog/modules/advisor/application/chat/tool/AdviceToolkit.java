@@ -343,7 +343,8 @@ public class AdviceToolkit {
   @Tool(name = "adviceChecks", description = "일일 판단에 대한 사후 점검과 채점: 아침 점검(07:30, 미국 마감×β 예상 갭, REINFORCE/HOLD/CAUTION — "
       + "morning.detail.usClosed=true 는 판단 기준일 날짜의 미국 새 세션이 없었다(usDate < 기준일, 미국 휴장)는 뜻이며 '미국 장 마감 후' 가 아니다), "
       + "장중 점검(12:00 지수 대비 앞선 픽 비율 agreement·판정, 지수 방향 적중은 comment 에 따로 — agreementBasis EXCESS(2026-10-16~)·ABSOLUTE(그 전, 전일 대비 상승 비율)), "
-      + "픽별 채점(진입·청산가, 수익률, 벤치마크 대비 초과수익, 상태), 지수·섹터·추세 콜 채점(적중·Brier). baseDate 생략 시 가장 최근 판단. "
+      + "픽별 채점(진입·청산가, 수익률, 벤치마크 대비 초과수익, 상태 — excessEq 는 KOSPI200 구성 종목 중앙값 대비, 2026-12-21~ 채점분만), "
+      + "지수·섹터·추세 콜 채점(적중·Brier). baseDate 생략 시 가장 최근 판단. "
       + "'그 판단 맞았어?', '점검 결과는?' 에 쓴다. 채점은 청산일이 지나야 생긴다.")
   public Map<String, Object> adviceChecks(@ToolParam(required = false, description = "판단 기준일 yyyy-MM-dd. 생략하면 가장 최근") String baseDate, ToolContext context) {
     return support.run("adviceChecks", context, () -> {
@@ -395,6 +396,9 @@ public class AdviceToolkit {
         ToolJson.put(x, "ret", ToolJson.r4(s.ret()));
         ToolJson.put(x, "bench", ToolJson.r4(s.benchRet()));
         ToolJson.put(x, "excess", ToolJson.r4(s.excessRet()));
+        // 2026-12-21: 동일가중 벤치(KOSPI200 구성 종목 중앙값) 대비 — 그 전 채점분은 null 이라 키가 빠진다
+        ToolJson.put(x, "benchEq", ToolJson.r4(s.benchEqRet()));
+        ToolJson.put(x, "excessEq", ToolJson.r4(s.excessEqRet()));
         scores.add(x);
       }
       ToolJson.put(m, "pickScores", scores.isEmpty() ? null : scores);
@@ -508,9 +512,13 @@ public class AdviceToolkit {
     return items;
   }
 
-  @Tool(name = "performanceSummary", description = "최근 weeks 주(기본 8, 최대 52)의 판단 성과 요약: 변형별(LIVE 발행본·QUANT_TOPN 정량 섀도·LLM_NOMEM·LLM_NONEWS) 픽 수·적중률·"
+  @Tool(name = "performanceSummary", description = "최근 weeks 주(기본 8, 최대 52)의 판단 성과 요약: 변형별(LIVE 발행본·QUANT_TOPN 정량 섀도·LLM_NOMEM·LLM_NONEWS·LLM_TOOLS) 픽 수·적중률·"
       + "평균 초과수익±표준오차·후보군 평균·부가가치(픽−후보군), 국면 콜 적중률·Brier skill, 추세 전망 적중률, 아침 점검 적중률(임계 σ 기준별 byBasis), 확신 보정표. "
+      + "LLM_TOOLS(2026-12-21~)는 도구를 쓰는 LLM 의 제외 판단 섀도다 — 픽 = 남긴 후보 전부(LONG 0.55)라 valueAdd 가 곧 '제외 효과'이고 방향 콜·근거·섹터는 없다. "
+      + "같은 날 후보끼리는 독립이 아니므로 picks 가 많아도 판단 일수(advices)를 표본으로 읽는다. "
       + "기간 안에 가중치 세트가 바뀌었으면 변형마다 byWeightSet(세트별 픽 KPI)을 준다 — 다른 점수 규칙이 섞인 합계라 세트별로도 읽는다. "
+      + "meanExcessEq·hitRateEq·eqPicks: Eq 는 KOSPI200 구성 종목 중앙값 대비(2026-12-21~ 채점분만, 그 전은 null) — 지수(시총가중) 대비 meanExcess 와 나란히 읽어 "
+      + "대형주 쏠림 구간의 종목 선택 효과를 본다(eqPicks 가 picks 보다 작으면 일부 픽만의 값). "
       + "'봇 성적 어때?', '적중률은?' 에 쓴다. n(표본 수)이 작으면 반드시 그 사실을 함께 말한다.")
   public Map<String, Object> performanceSummary(@ToolParam(required = false, description = "최근 몇 주 (1~52, 기본 8)") Integer weeks, ToolContext context) {
     return support.run("performanceSummary", context, () -> {
@@ -535,6 +543,10 @@ public class AdviceToolkit {
         ToolJson.put(x, "valueAdd", ToolJson.r4(v.valueAdd()));
         x.put("avoidPicks", v.avoidPicks());
         ToolJson.put(x, "avoidMeanExcess", ToolJson.r4(v.avoidMeanExcess()));
+        // 2026-12-21: 동일가중 벤치(KOSPI200 구성 종목 중앙값) 대비 — 그 전 채점분은 null 이라 키가 빠지고 eqPicks 는 0
+        ToolJson.put(x, "meanExcessEq", ToolJson.r4(v.meanExcessEq()));
+        ToolJson.put(x, "hitRateEq", ToolJson.r4(v.hitRateEq()));
+        x.put("eqPicks", v.eqPicks());
         // 2026-10-16: 세트가 2개 이상 섞인 기간만 세트별 분해를 싣는다(한 세트면 합계와 같아 토큰만 쓴다)
         if (v.byWeightSet().size() > 1) {
           x.put("byWeightSet", v.byWeightSet().stream().map(s -> {
@@ -544,6 +556,7 @@ public class AdviceToolkit {
             y.put("picks", s.picks());
             ToolJson.put(y, "hitRate", ToolJson.r4(s.hitRate()));
             ToolJson.put(y, "meanExcess", ToolJson.r4(s.meanExcess()));
+            ToolJson.put(y, "meanExcessEq", ToolJson.r4(s.meanExcessEq()));
             return y;
           }).toList());
         }

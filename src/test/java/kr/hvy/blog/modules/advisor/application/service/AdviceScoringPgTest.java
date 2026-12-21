@@ -60,7 +60,7 @@ import org.testcontainers.utility.DockerImageName;
 
 /**
  * 채점 규약을 합성 데이터로 고정한다: D+1 시가 진입/D+h 종가 청산, 벤치마크(지수 상수 → 0), 배당 가산, 정지 → 마지막 종가 SUSPENDED, 진입가 없음 MISSING,
- * 미도래 empty, 국면 밴드·Brier, 섹터 MV 폴백, 잠정→확정 덮어쓰기, ScoreJob 의 미채점 탐색·스코어보드, KPI 집계.
+ * 미도래 empty, 국면 밴드·Brier, 섹터 MV 폴백, 잠정→확정 덮어쓰기, ScoreJob 의 미채점 탐색·스코어보드, KPI 집계, 동일가중 벤치(KOSPI200 구성 종목 중앙값).
  */
 @Testcontainers
 class AdviceScoringPgTest {
@@ -121,6 +121,7 @@ class AdviceScoringPgTest {
       restore(1, k);
     }
     restore(20, 11);
+    clearEqMembers();
     runId = jdbc.queryForObject("INSERT INTO tb_advisor_run (job_type, trigger_type, status, created_at, updated_at) "
         + "VALUES ('ADVISE', 'API', 'SUCCESS', NOW(), NOW()) RETURNING run_id", Long.class);
   }
@@ -535,6 +536,106 @@ class AdviceScoringPgTest {
   }
 
   @Test
+  @DisplayName("동일가중 벤치: 기준일 시점 KOSPI200 구성 종목(편입 전·편출 후·비구성·시가 0·청산가 결측 제외)의 D+1 시가→D+h 종가 수익률(배당 포함) 중앙값, "
+      + "유효 종목 100 미만이면 NULL, 재채점이 값을 갱신하고 KPI 가 meanExcessEq·hitRateEq·eqPicks 를 낸다(기존 지표 불변)")
+  void equalWeightBenchmark() {
+    try {
+      LocalDate entry = D.get(11);
+      LocalDate exit = D.get(15);
+      // 합성 구성 종목 14개(kospi200(i), 시가=종가) + 추가 구성 종목 Q000~Q084 85개 = 99개. Q010 은 D13 배당 2원(진입일 원주가 101 대비)
+      for (int j = 0; j < 85; j++) {
+        String t = eqTicker(j);
+        insertEqHistory(t, D.getFirst(), null, true);
+        insertEqPrice(t, entry, 100, 101);
+        insertEqPrice(t, exit, eqExitClose(j), eqExitClose(j));
+      }
+      jdbc.update("INSERT INTO tb_stock_corporate_action (ticker, effective_date, action_type, cash_amount, source) VALUES (?, ?, 'DIVIDEND', 2, 'KSD')",
+          eqTicker(10), D.get(13));
+      // 제외돼야 하는 종목: 모두 +50% 라 섞이면 개수가 100 을 넘고 중앙값도 움직인다
+      insertEqHistory("Q900", D.get(12), null, true);                 // 기준일(D10) 뒤 편입
+      insertEqHistory("Q901", D.getFirst(), D.get(5), true);          // 기준일 전 편출
+      insertEqHistory("Q901", D.get(5), null, false);
+      insertEqHistory("Q903", D.getFirst(), null, false);             // 비구성
+      insertEqHistory("Q904", D.getFirst(), null, true);              // 진입일 시가 0
+      for (String t : List.of("Q900", "Q901", "Q903", "Q904")) {
+        insertEqPrice(t, entry, t.equals("Q904") ? 0 : 100, 101);
+        insertEqPrice(t, exit, 150, 150);
+      }
+      insertEqHistory("Q902", D.getFirst(), null, true);              // 청산일 가격 결측 → 아직 세지 않는다
+      insertEqPrice("Q902", entry, 100, 101);
+
+      long adviceId = insertAdvice(D.get(10), AdviceVariant.LIVE, List.of(0, 5, 12, 30),
+          Map.of(0, PickDirection.LONG, 5, PickDirection.LONG, 30, PickDirection.LONG));
+      AdviceHeader advice = adviceWriter.findById(adviceId).orElseThrow();
+      scoring.score(advice, 5, ScoreStage.PROVISIONAL);
+      scoring.score(advice, 1, ScoreStage.PROVISIONAL);
+
+      List<CandidateScoreRow> h5 = scoresAt(adviceId, 5);
+      assertThat(h5).as("유효 구성 종목 99개 < 100 → NULL (제외 대상이 섞였다면 100 이상)").hasSize(4)
+          .allSatisfy(r -> {
+            assertThat(r.benchEqRet()).isNull();
+            assertThat(r.excessEqRet()).isNull();
+            assertThat(r.excessRet()).as("기존 지수 대비 초과는 그대로").isNotNull();
+          });
+      CandidateScoreRow t05 = byTicker(h5, 5);
+      assertThat(t05.excessRet()).isCloseTo(AdvisorSyntheticData.close(5, 15) / AdvisorSyntheticData.close(5, 11) - 1, within(1e-9));
+      // h=1(진입=청산=D11): Q902 도 D11 가격이 있어 100개 — 합성 14개 0, 추가 86개 101/100−1 → 중앙값 0.01. 모든 호라이즌에 같은 방식
+      List<CandidateScoreRow> h1 = scoresAt(adviceId, 1);
+      assertThat(h1).hasSize(4).allSatisfy(r -> assertThat(r.benchEqRet()).isCloseTo(101.0 / 100 - 1, within(1e-12)));
+      assertThat(byTicker(h1, 5).excessEqRet()).isCloseTo(0 - (101.0 / 100 - 1), within(1e-12));
+
+      // 청산가가 들어오면 100개 → 확정 재채점이 NULL 을 중앙값으로 덮어쓴다
+      insertEqPrice("Q902", exit, 100.5, 100.5);
+      scoring.score(advice, 5, ScoreStage.CONFIRMED);
+      double median = median(eqReturns(100.5));
+      h5 = scoresAt(adviceId, 5);
+      assertThat(h5).allSatisfy(r -> {
+        assertThat(r.stage()).isEqualTo(ScoreStage.CONFIRMED);
+        assertThat(r.benchEqRet()).isCloseTo(median, within(1e-12));
+        assertThat(r.excessEqRet()).isCloseTo(r.ret() - median, within(1e-12));
+      });
+
+      // 구성 종목 가격이 바뀌면 재채점이 값을 갱신한다
+      jdbc.update("UPDATE tb_stock_daily_price SET open_price = 130, close_price = 130 WHERE ticker = 'Q902' AND trade_date = ?", exit);
+      scoring.score(advice, 5, ScoreStage.CONFIRMED);
+      double updated = median(eqReturns(130));
+      assertThat(updated).isNotEqualTo(median);
+      h5 = scoresAt(adviceId, 5);
+      assertThat(h5).allSatisfy(r -> assertThat(r.benchEqRet()).isCloseTo(updated, within(1e-12)));
+      double eq00 = byTicker(h5, 0).excessEqRet();
+      double eq05 = byTicker(h5, 5).excessEqRet();
+      double eq30 = byTicker(h5, 30).excessEqRet();
+      assertThat(eq00).as("T00 은 수익률 0 → 중앙값 미달").isNegative();
+      assertThat(eq05).isPositive();
+      assertThat(eq30).isPositive();
+
+      // 구성 종목 가격이 없는 구간(D5 → D6~D10: 추가 종목 가격 없음, 합성 14개뿐)은 NULL — KPI 는 그 픽을 eqPicks 에서 뺀다
+      long early = insertAdvice(D.get(5), AdviceVariant.LIVE, List.of(12), Map.of(12, PickDirection.LONG));
+      scoring.score(adviceWriter.findById(early).orElseThrow(), 5, ScoreStage.PROVISIONAL);
+      assertThat(scoresAt(early, 5)).singleElement().satisfies(r -> {
+        assertThat(r.benchEqRet()).isNull();
+        assertThat(r.excessEqRet()).isNull();
+      });
+
+      AdvisorKpiService.VariantSummary live = kpi.variantSummary(AdviceVariant.LIVE, D.getFirst(), D.getLast());
+      double e12 = byTicker(scoresAt(early, 5), 12).excessRet();
+      assertThat(live.picks()).isEqualTo(4);
+      assertThat(live.meanExcess()).as("기존 지표는 4픽 그대로")
+          .isCloseTo((byTicker(h5, 0).excessRet() + byTicker(h5, 5).excessRet() + byTicker(h5, 30).excessRet() + e12) / 4, within(1e-12));
+      assertThat(live.eqPicks()).isEqualTo(3);
+      assertThat(live.meanExcessEq()).isCloseTo((eq00 + eq05 + eq30) / 3, within(1e-12));
+      assertThat(live.hitRateEq()).isCloseTo(2.0 / 3, within(1e-12));
+      assertThat(live.byWeightSet()).singleElement().satisfies(set -> assertThat(set.meanExcessEq()).isCloseTo(live.meanExcessEq(), within(1e-12)));
+      AdvisorKpiService.VariantSummary quant = kpi.variantSummary(AdviceVariant.QUANT_TOPN, D.getFirst(), D.getLast());
+      assertThat(quant.eqPicks()).isZero();
+      assertThat(quant.meanExcessEq()).isNull();
+      assertThat(quant.hitRateEq()).isNull();
+    } finally {
+      clearEqMembers();
+    }
+  }
+
+  @Test
   @DisplayName("T+5 채점이 결측(MISSING)인 픽 노트는 OPEN 유지 + finalized_at 만 찍혀 확정 대기·보충에서 빠지고, 결정 호라이즌 채점 전 판단의 노트는 그대로 둔다")
   void missingPickNotesAreClosedWithoutExcess() {
     // T20 은 진입일(D11) 행이 없어 h=5 채점이 MISSING 이 된다
@@ -879,6 +980,68 @@ class AdviceScoringPgTest {
     return kr.hvy.blog.modules.advisor.domain.model.PickNoteRow.builder().adviceId(adviceId).checkId(checkId).ticker(ticker).baseDate(D.get(10))
         .notedAt(java.time.Instant.parse("2026-08-18T03:00:00Z")).direction(PickDirection.LONG).conviction(0.7).excessRate(excess).zScore(excess * 100)
         .noteClass(cls).tags(Map.of("excessBasis", "OPEN", "offHours", false)).status(kr.hvy.blog.modules.advisor.domain.code.PickNoteStatus.OPEN).runId(runId).build();
+  }
+
+  /** 동일가중 벤치용 추가 구성 종목: 마스터·지표·섹터 행이 없어 유니버스·breadth·섹터 MV·IC 에는 보이지 않고 이력·가격만으로 벤치에 잡힌다 */
+  private static String eqTicker(int j) {
+    return String.format("Q%03d", j);
+  }
+
+  /** 추가 구성 종목 j 의 청산일 종가 (96.0 + 0.1·j, NUMERIC(18,2) 에 정확히 들어가는 값) */
+  private static double eqExitClose(int j) {
+    return (960 + j) / 10.0;
+  }
+
+  /**
+   * D10 기준 h=5(D11 시가 → D15 종가) 구성 종목 수익률 손계산: 합성 14개(시가=종가) + Q000~Q084(시가 100, Q010 은 배당 2/101 가산) + Q902(청산가 인자).
+   */
+  private static List<Double> eqReturns(double q902Exit) {
+    List<Double> rets = new java.util.ArrayList<>();
+    for (int i = 0; i < AdvisorSyntheticData.TICKERS; i++) {
+      if (AdvisorSyntheticData.kospi200(i)) {
+        rets.add(AdvisorSyntheticData.close(i, 15) / AdvisorSyntheticData.close(i, 11) - 1);
+      }
+    }
+    for (int j = 0; j < 85; j++) {
+      rets.add(eqExitClose(j) / 100.0 - 1 + (j == 10 ? 2.0 / 101.0 : 0));
+    }
+    rets.add(q902Exit / 100.0 - 1);
+    return rets;
+  }
+
+  /** percentile_cont(0.5) 와 같은 중앙값: 짝수 개면 가운데 두 값의 평균 */
+  private static double median(List<Double> values) {
+    List<Double> sorted = values.stream().sorted().toList();
+    int n = sorted.size();
+    return n % 2 == 1 ? sorted.get(n / 2) : (sorted.get(n / 2 - 1) + sorted.get(n / 2)) / 2;
+  }
+
+  /** 마스터 SCD2 이력 1행([validFrom, validTo) 반열림) */
+  private void insertEqHistory(String ticker, LocalDate validFrom, LocalDate validTo, boolean kospi200) {
+    jdbc.update("INSERT INTO tb_stock_master_history (ticker, valid_from, valid_to, stock_name, market_type, security_group, is_kospi200, is_krx300, is_suspended, "
+        + "is_administrative, is_active, snapshot_hash) VALUES (?, ?, ?, ?, 'KOSPI', 'ST', ?, FALSE, FALSE, FALSE, TRUE, 'h')", ticker, validFrom, validTo, ticker, kospi200);
+  }
+
+  /** 원주가 일봉 1행 (시가·종가 지정, 고가·저가는 종가) */
+  private void insertEqPrice(String ticker, LocalDate date, double open, double close) {
+    java.math.BigDecimal o = java.math.BigDecimal.valueOf(open);
+    java.math.BigDecimal c = java.math.BigDecimal.valueOf(close);
+    jdbc.update("INSERT INTO tb_stock_daily_price (ticker, trade_date, open_price, high_price, low_price, close_price, volume, trading_value, change_rate) "
+        + "VALUES (?, ?, ?, ?, ?, ?, 1000, 2000000000, 0.5)", ticker, date, o, c, c, c);
+  }
+
+  /** 추가 구성 종목(Q*) 이력·가격 정리 — 다른 테스트의 합성 데이터에 섞이지 않게 setUp·finally 에서 지운다 */
+  private void clearEqMembers() {
+    jdbc.update("DELETE FROM tb_stock_master_history WHERE ticker LIKE 'Q%'");
+    jdbc.update("DELETE FROM tb_stock_daily_price WHERE ticker LIKE 'Q%'");
+  }
+
+  private List<CandidateScoreRow> scoresAt(long adviceId, int h) {
+    return scoreWriter.candidateScores(adviceId).stream().filter(r -> r.horizonDays() == h).toList();
+  }
+
+  private static CandidateScoreRow byTicker(List<CandidateScoreRow> rows, int i) {
+    return rows.stream().filter(r -> r.ticker().equals(AdvisorSyntheticData.ticker(i))).findFirst().orElseThrow();
   }
 
   private void restore(int i, int k) {

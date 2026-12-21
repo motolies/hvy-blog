@@ -71,6 +71,11 @@ public class PromptResources {
    * 선택·순위는 LongTermNarrativeGuard 가 규칙 쪽으로 강제한다. 판단 모델(judge)
    */
   public static final String LONGTERM_VERSION = "longterm-v2";
+  /**
+   * advice-tools-v1 (2026-12-21): 도구 섀도(LLM_TOOLS) — advice-v11 과 같은 입력 JSON 에서 DB·KIS 일괄 조회 도구(marketStats·corporateEvents·investOpinions·
+   * loanTransactions)로 후보 중 "뺄 종목" 만 근거와 함께 고른다(ToolVetoResponse). 근거 없는 제외 금지·빈 배열이 정상 답. 판단 모델(judge)이 도구 루프로 답한다
+   */
+  public static final String TOOLS_VERSION = "advice-tools-v1";
   static final String BASE = "prompts/advisor/";
 
   private final String adviceSystem;
@@ -87,6 +92,8 @@ public class PromptResources {
   private final String h20Sha256;
   private final String longTermSystem;
   private final String longTermSha256;
+  private final String toolsSystem;
+  private final String toolsSha256;
 
   public PromptResources() {
     this.adviceSystem = load(BASE + "advice-system-v11.md");
@@ -103,6 +110,8 @@ public class PromptResources {
     this.h20Sha256 = sha256(h20System);
     this.longTermSystem = load(BASE + "advice-longterm-v2.md");
     this.longTermSha256 = sha256(longTermSystem);
+    this.toolsSystem = load(BASE + "advice-tools-v1.md");
+    this.toolsSha256 = sha256(toolsSystem);
   }
 
   public String adviceSystem() {
@@ -159,6 +168,15 @@ public class PromptResources {
 
   public String longTermSha256() {
     return longTermSha256;
+  }
+
+  /** 도구 섀도(LLM_TOOLS) 시스템 프롬프트 (advice-tools-v1) */
+  public String toolsSystem() {
+    return toolsSystem;
+  }
+
+  public String toolsSha256() {
+    return toolsSha256;
   }
 
   static String load(String path) {

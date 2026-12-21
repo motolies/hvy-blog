@@ -106,6 +106,7 @@ public class AdvisorProperties {
   private News news = new News();
   private Scoring scoring = new Scoring();
   private Ic ic = new Ic();
+  private Gate gate = new Gate();
   private Lesson lesson = new Lesson();
   private Shadow shadow = new Shadow();
   private Model model = new Model();
@@ -118,7 +119,7 @@ public class AdvisorProperties {
   private H20 h20 = new H20();
   private LongTerm longTerm = new LongTerm();
 
-  /** 프롬프트 입력 스냅샷·원본 출력 보존 일수 */
+  /** 프롬프트 입력 스냅샷·원본 출력과 도구 호출 기록(tb_advisor_tool_call, 2026-12-21~) 보존 일수 — WeeklyReviewJob CLEANUP 단계가 지운다 */
   private int retentionDays = 180;
 
   /**
@@ -206,6 +207,8 @@ public class AdvisorProperties {
     validateRegime();
     validateH20();
     validateLongTerm();
+    validateIc();
+    validateShadowTools();
     if (!enabled) {
       log.info("advisor 비활성(advisor.enabled=false) — AI 판단 잡·ChatClient 미등록");
       return;
@@ -213,6 +216,13 @@ public class AdvisorProperties {
     if (!diagnosticHorizons.contains(trend.getScoreHorizonDays())) {
       log.warn("advisor.trend.score-horizon-days={} 가 diagnostic-horizons={} 에 없어 추세 전망(TREND) 채점이 영원히 돌지 않습니다",
           trend.getScoreHorizonDays(), diagnosticHorizons);
+    }
+    if (shadow.getTools().isEnabled()) {
+      log.info("advisor 도구 섀도(LLM_TOOLS) 켜짐: names={}, max-calls={}(도구당 {}), deadline={}초", shadow.getTools().getNames(),
+          shadow.getTools().getMaxCalls(), shadow.getTools().getMaxCallsPerTool(), shadow.getTools().getDeadlineSeconds());
+    }
+    if (gate.getEvidenceMin() != null) {
+      log.info("advisor.gate.evidence-min={} — 현재는 기록만 하고 픽에 강제하지 않습니다", gate.getEvidenceMin());
     }
     if (isConfigured()) {
       log.info("advisor 설정 확인: claude={}(judge={}, assist={}), openai={}(judge={}, assist={}), horizon={}일(IC {}·학습 {}), markets={}, pickUniverse={}, candidates={}, picks={}~{}, trend=[{}..{}] confirm {}일",
@@ -381,6 +391,49 @@ public class AdvisorProperties {
     }
     if (!"Y".equals(lt.getFinancialPeriodType()) && !"Q".equals(lt.getFinancialPeriodType())) {
       throw new IllegalStateException("advisor.long-term.financial-period-type 은 Y 또는 Q: " + lt.getFinancialPeriodType());
+    }
+  }
+
+  /**
+   * advisor.ic 검증(2026-12-21). 배수 하한 ≤ 상한, prior·최소 n_eff ≥ 0, 기준 IC > 0(배수 = ĪC / 기준 IC 의 분모), 창 > 0, 주간 변동 상한 ≥ 0(0 = 비활성).
+   * 잘못된 값은 가중치 세트를 조용히 0·무한대로 만들므로 기동을 거부한다.
+   */
+  void validateIc() {
+    Ic c = ic;
+    if (c.getMultiplierMin() > c.getMultiplierMax()) {
+      throw new IllegalStateException("advisor.ic.multiplier-min(" + c.getMultiplierMin() + ") ≤ multiplier-max(" + c.getMultiplierMax() + ") 이어야 합니다");
+    }
+    if (c.getPriorNEff() < 0 || c.getMinNEff() < 0) {
+      throw new IllegalStateException("advisor.ic.prior-n-eff(" + c.getPriorNEff() + ")·min-n-eff(" + c.getMinNEff() + ") 는 0 이상이어야 합니다");
+    }
+    if (!(c.getReferenceIc() > 0)) {
+      throw new IllegalStateException("advisor.ic.reference-ic 는 양수여야 합니다: " + c.getReferenceIc());
+    }
+    if (c.getWindowDays() <= 0) {
+      throw new IllegalStateException("advisor.ic.window-days 는 양수여야 합니다: " + c.getWindowDays());
+    }
+    if (!(c.getMaxMultiplierStep() >= 0)) {
+      throw new IllegalStateException("advisor.ic.max-multiplier-step 은 0 이상이어야 합니다(0 = 비활성): " + c.getMaxMultiplierStep());
+    }
+  }
+
+  /**
+   * advisor.shadow.tools 검증(2026-12-21). 호출 상한·마감은 1 이상, names 는 알려진 도구 이름({@link Tools#KNOWN_NAMES})의 부분집합 —
+   * 오타는 그 도구가 조용히 빠진 섀도가 되므로 기동을 거부한다. 꺼져 있어도 검사한다(켜기 전에 드러나게).
+   */
+  void validateShadowTools() {
+    Tools t = shadow.getTools();
+    if (t.getMaxCalls() < 1 || t.getMaxCallsPerTool() < 1 || t.getDeadlineSeconds() < 1) {
+      throw new IllegalStateException("advisor.shadow.tools 는 max-calls(" + t.getMaxCalls() + ")·max-calls-per-tool(" + t.getMaxCallsPerTool()
+          + ")·deadline-seconds(" + t.getDeadlineSeconds() + ") 가 모두 1 이상이어야 합니다");
+    }
+    if (t.getNames() == null) {
+      throw new IllegalStateException("advisor.shadow.tools.names 가 없습니다 — 허용: " + Tools.KNOWN_NAMES);
+    }
+    for (String name : t.getNames()) {
+      if (!Tools.KNOWN_NAMES.contains(name)) {
+        throw new IllegalStateException("advisor.shadow.tools.names 에 모르는 도구 '" + name + "' — 허용: " + Tools.KNOWN_NAMES);
+      }
     }
   }
 
@@ -658,6 +711,22 @@ public class AdvisorProperties {
      * 나머지는 경고로 남긴다(IC_BACKFILL?baseDate= 로 보충). IC 행이 없는 첫 ADVISE 가 2020 년부터 6년치를 SQL 한 번에 돌던 2026-09-13 결함 방지.
      */
     private int incrementalMaxDays = 45;
+
+    /**
+     * 주간 갱신(WEEKLY)에서 시그널 배수가 직전 활성 세트 대비 한 번에 움직일 수 있는 최대 폭(|m_new − m_prev| ≤ step, 2026-12-21). 0 이면 비활성.
+     * 사전 추정(BACKFILL)은 재기준화 목적이라 적용하지 않는다. 0.25 는 백테스트로 검증하지 않은 초기값이다
+     */
+    private double maxMultiplierStep = 0.25;
+  }
+
+  /**
+   * 판단 게이트(2026-12-21). 지금은 기록만 한다 — 근거 비율은 run 메타·guard_json·Slack 에 남고, 임계값이 있어도 픽을 바꾸지 않는다.
+   */
+  @Data
+  public static class Gate {
+
+    /** 근거 비율(EvidenceRatio) 하한. null 이면 기록만. 값이 있어도 현재는 강제하지 않는다(측정 누적 뒤 별도 판단) */
+    private Double evidenceMin = null;
   }
 
   @Data
@@ -696,6 +765,42 @@ public class AdvisorProperties {
 
     /** 주간 재현성 측정: 직전 LIVE 입력을 동결한 채 재실행하는 횟수 (0 이면 끔). 픽 집합 Jaccard < 0.7 이면 보고에 경고 */
     private int reproducibilityRuns = 3;
+
+    /** 도구를 쓰는 LLM 섀도(LLM_TOOLS) */
+    private Tools tools = new Tools();
+  }
+
+  /**
+   * 도구 섀도(LLM_TOOLS, 2026-12-21). 판단 LLM 에 DB·KIS 일괄 조회 도구를 주고 후보 중 "뺄 종목"만 받는다. LIVE 발행 뒤 격리 단계라 LIVE 에 영향이 없다.
+   */
+  @Data
+  public static class Tools {
+
+    /** 도구 이름 전체 — 도구 구현의 @Tool name 과 같아야 한다. names 는 이 목록의 부분집합만 허용(기동 검증) */
+    public static final List<String> KNOWN_NAMES = List.of("marketStats", "corporateEvents", "investOpinions", "loanTransactions");
+
+    /** 켜기 스위치 (env ADVISOR_SHADOW_TOOLS_ENABLED). 꺼져 있으면 SHADOW_TOOLS 단계를 건너뛴다 */
+    private boolean enabled = false;
+
+    /** 판단 1회의 도구 호출 총 상한 */
+    private int maxCalls = 12;
+
+    /** 도구 1종의 호출 상한 */
+    private int maxCallsPerTool = 6;
+
+    /** 소프트 마감(초) — 넘으면 더 이상 도구를 주지 않고 답을 받는다 */
+    private int deadlineSeconds = 240;
+
+    /**
+     * LLM 에 주는 도구. 여기서 빼면 그 도구는 LLM 에 주지 않는다 — KIS 신규 API(investOpinions·loanTransactions)는 실측 전이면 빼고
+     * DB 도구 2개만으로 켤 수 있다
+     */
+    private List<String> names = new ArrayList<>(KNOWN_NAMES);
+
+    /** 이 도구를 LLM 에 주는가 */
+    public boolean allows(String toolName) {
+      return names != null && names.contains(toolName);
+    }
   }
 
   @Data

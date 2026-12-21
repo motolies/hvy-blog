@@ -25,6 +25,7 @@ import kr.hvy.blog.modules.advisor.domain.model.WeightSet;
 import kr.hvy.blog.modules.advisor.repository.jdbc.AdviceWriter;
 import kr.hvy.blog.modules.advisor.repository.jdbc.PickNoteRepository;
 import kr.hvy.blog.modules.advisor.repository.jdbc.PromptInputWriter;
+import kr.hvy.blog.modules.advisor.repository.jdbc.ToolCallWriter;
 import kr.hvy.blog.modules.advisor.repository.jdbc.WeightSetRepository;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -41,7 +42,7 @@ import org.springframework.stereotype.Component;
  *   <li>교훈: 사후 성과 갱신·폐기 → 셀 집계 → 보조 모델 제안 → 규칙 검증 저장 (누적 픽 게이트 뒤)</li>
  *   <li>재현성: 직전 LIVE 입력을 동결한 채 N회 재실행 → 픽 집합 Jaccard (재실행끼리 판단 주체가 같을 때만 판정)</li>
  *   <li>메모리 점검(note-v1): 최근 4주 LIVE vs LLM_NOMEM 픽 Jaccard·|Δconviction|(사전 등록 판정의 재료, 운영 문서 §8) + 확정 지연 노트 수(finalize 정지 경보)</li>
- *   <li>주간 보고 발행, 프롬프트 스냅샷 보존 정리</li>
+ *   <li>주간 보고 발행, 프롬프트 스냅샷·도구 호출 기록 보존 정리</li>
  * </ol>
  * 각 단계는 격리되어 하나가 죽어도 나머지는 진행하고 run 은 PARTIAL 로 남는다.
  */
@@ -70,6 +71,7 @@ public class WeeklyReviewJob implements AdvisorJob {
   private final AdvisorKpiService kpi;
   private final AdviceWriter adviceWriter;
   private final PromptInputWriter promptInputs;
+  private final ToolCallWriter toolCalls;
   private final PromptResources prompts;
   private final MarketJudgeClient judge;
   private final MarketJudgeClient assist;
@@ -83,7 +85,8 @@ public class WeeklyReviewJob implements AdvisorJob {
    * 생성자를 둘(Spring 용·테스트 용) 두면 @Autowired 없는 Spring 은 기본 생성자로 후퇴해 기동이 실패하므로(2026-09-13) 하나만 유지한다.
    */
   public WeeklyReviewJob(AdvisorProperties properties, ScoreJob scoreJob, SignalIcService icService, WeightSetRepository weightSets,
-      LessonService lessonService, AdvisorKpiService kpi, AdviceWriter adviceWriter, PromptInputWriter promptInputs, PromptResources prompts,
+      LessonService lessonService, AdvisorKpiService kpi, AdviceWriter adviceWriter, PromptInputWriter promptInputs, ToolCallWriter toolCalls,
+      PromptResources prompts,
       @Qualifier(MarketJudgeClient.JUDGE_BEAN) MarketJudgeClient judge, @Qualifier(MarketJudgeClient.ASSIST_BEAN) MarketJudgeClient assist,
       AdvisorNotifier notifier, JdbcTemplate jdbc, PickNoteRepository notes, TradingCalendar calendar) {
     this.properties = properties;
@@ -94,6 +97,7 @@ public class WeeklyReviewJob implements AdvisorJob {
     this.kpi = kpi;
     this.adviceWriter = adviceWriter;
     this.promptInputs = promptInputs;
+    this.toolCalls = toolCalls;
     this.prompts = prompts;
     this.judge = judge;
     this.assist = assist;
@@ -222,8 +226,11 @@ public class WeeklyReviewJob implements AdvisorJob {
       }
     });
 
-    // ⑥ 보존 정리
-    steps.run("CLEANUP", () -> execution.putMetadata("promptInputsDeleted", promptInputs.deleteOlderThan(properties.getRetentionDays())));
+    // ⑥ 보존 정리: 프롬프트 스냅샷과 도구 호출 기록(LLM_TOOLS 섀도, 2026-12-21)을 같은 보존 일수(advisor.retention-days)로 지운다
+    steps.run("CLEANUP", () -> {
+      execution.putMetadata("promptInputsDeleted", promptInputs.deleteOlderThan(properties.getRetentionDays()));
+      execution.putMetadata("toolCallsDeleted", toolCalls.deleteOlderThan(properties.getRetentionDays()));
+    });
     warnings.forEach(execution::warn);
   }
 

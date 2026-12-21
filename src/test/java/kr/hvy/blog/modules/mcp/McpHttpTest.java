@@ -133,6 +133,17 @@ class McpHttpTest {
             .structuredContent().toString()).contains("bad_argument");
         assertThat(client.callTool(new McpSchema.CallToolRequest("screenStocks", Map.of("filters", java.util.List.of(Map.of("column", "ret_20d", "op", "LIKE", "value", 1)), "sort", "ret_20d")))
             .structuredContent().toString()).contains("bad_argument");
+        // signalIc groupBy(2026-12-21): 생략하면 기존 창 통계 그대로, regime 이면 국면별 묶음(IC 행이 없으면 빈 목록), 그 밖의 값은 bad_argument
+        var signalIcTool = client.listTools().tools().stream().filter(t -> t.name().equals("signalIc")).findFirst().orElseThrow();
+        assertThat(signalIcTool.inputSchema().toString()).contains("groupBy");
+        assertThat(signalIcTool.description()).contains("nEff");
+        var plainIc = client.callTool(new McpSchema.CallToolRequest("signalIc", Map.of()));
+        assertThat(plainIc.isError()).isFalse();
+        assertThat(plainIc.structuredContent().toString()).contains("statistics", "window=120", "horizonDays=5").doesNotContain("groupBy", "regimeIc");
+        var regimeIc = client.callTool(new McpSchema.CallToolRequest("signalIc", Map.of("groupBy", "regime", "asOf", "2026-01-02")));
+        assertThat(regimeIc.isError()).as(regimeIc.structuredContent().toString()).isFalse();
+        assertThat(regimeIc.structuredContent().toString()).contains("groupBy=regime", "byRegime=[]", "byTrend=[]", "overall=[]", "minNEff=24", "indexCode=0001");
+        assertThat(client.callTool(new McpSchema.CallToolRequest("signalIc", Map.of("groupBy", "sector"))).structuredContent().toString()).contains("bad_argument");
         assertThat(client.listResources().resources()).hasSize(3);
         for (String uri : java.util.List.of("stock://guide","advice://guide","stock://catalog"))
           assertThat(client.readResource(new McpSchema.ReadResourceRequest(uri)).contents()).isNotEmpty();
@@ -192,5 +203,6 @@ class McpHttpTest {
     @Bean IntradayCheckWriter intraday(JdbcTemplate j) { return new IntradayCheckWriter(j); }
     @Bean PickNoteRepository notes(JdbcTemplate j) { return new PickNoteRepository(j); }
     @Bean SignalIcWriter ic(JdbcTemplate j) { return new SignalIcWriter(new kr.hvy.blog.modules.stock.repository.jdbc.BatchUpsertSupport(j),j); }
+    @Bean RegimeIcService regimeIc(NamedParameterJdbcTemplate j, AdvisorProperties p) { return new RegimeIcService(j, p); }
   }
 }

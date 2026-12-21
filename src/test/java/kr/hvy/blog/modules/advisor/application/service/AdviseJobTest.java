@@ -39,6 +39,7 @@ import kr.hvy.blog.modules.advisor.repository.jdbc.AdviceWriter;
 import kr.hvy.blog.modules.advisor.repository.jdbc.LessonRepository;
 import kr.hvy.blog.modules.advisor.repository.jdbc.PromptInputWriter;
 import kr.hvy.blog.modules.advisor.repository.jdbc.WeightSetRepository;
+import kr.hvy.blog.modules.stock.domain.model.MarketClock;
 import kr.hvy.common.infrastructure.notification.slack.message.SlackMessage;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -76,6 +77,9 @@ class AdviseJobTest {
   private final ObjectProvider<NewsFeatureService> newsProvider = mock(ObjectProvider.class);
   private final NewsFeatureService newsFeatures = mock(NewsFeatureService.class);
   private final RecentOutcomesService recentOutcomes = mock(RecentOutcomesService.class);
+  @SuppressWarnings("unchecked")
+  private final ObjectProvider<ToolShadowRunner> toolProvider = mock(ObjectProvider.class);
+  private final ToolShadowRunner toolRunner = mock(ToolShadowRunner.class);
   private final RecordingTransactionManager tx = new RecordingTransactionManager();
   private final LocalDate base = LocalDate.of(2026, 9, 11);
   private final AtomicInteger llmCalls = new AtomicInteger();
@@ -131,11 +135,12 @@ class AdviseJobTest {
     };
     job = new AdviseJob(properties, gate, icService, marketFeatures, screening, weightSets, new AdvicePromptBuilder(properties), new PromptResources(),
         new MarketJudgeClient(ChatClient.create(stub), "judge-x"), adviceWriter, promptInputs, lessons, notifier, hookProvider, newsProvider,
-        recentOutcomes, tx);
+        recentOutcomes, toolProvider, tx);
     // 기존 흐름 단언(헤더 수·advice id 순서)은 BROAD 섀도 없이 본다 — 기본값 KOSPI200 의 BROAD 섀도는 kospi200AddsBroadShadow 가 따로 본다
     properties.setPickUniverse(PickUniverse.ALL);
     when(hookProvider.getIfAvailable()).thenReturn(null);
     when(newsProvider.getIfAvailable()).thenReturn(newsFeatures);
+    when(toolProvider.getIfAvailable()).thenReturn(toolRunner);
     when(recentOutcomes.block(any())).thenReturn(Optional.empty());
     when(adviceWriter.firstNewsAdviceDate(AdviceKind.DAILY)).thenReturn(Optional.empty());
     when(adviceWriter.firstMemoryAdviceDate(AdviceKind.DAILY)).thenReturn(Optional.empty());
@@ -388,6 +393,7 @@ class AdviseJobTest {
     assertThat(execution.metadata("adviceKind")).isEqualTo("ADHOC");
     assertThat(execution.metadata("skip.SHADOW_QUANT")).isEqualTo(AdviseJob.ADHOC_SKIP);
     assertThat(execution.metadata("skip.SHADOW_NOMEM")).isEqualTo(AdviseJob.ADHOC_SKIP);
+    assertThat(execution.metadata("skip.SHADOW_TOOLS")).isEqualTo(AdviseJob.ADHOC_SKIP);
     assertThat(execution.metadata("skip.SCORE")).isEqualTo(AdviseJob.ADHOC_SKIP);
   }
 
@@ -667,6 +673,7 @@ class AdviseJobTest {
     Map<String, Object> incomplete = (Map<String, Object>) live.guard().get("incomplete");
     assertThat(incomplete).containsEntry("attempts", 2).containsEntry("reasons", List.of("summary", "rationale", "thesis:T00", "risk:T00"));
     assertThat(live.guard()).containsEntry("abstain", true);
+    assertThat(live.guard()).as("관망 전환 결과에도 근거 비율이 남는다").containsKey("evidence");
     assertThat(execution.metadata("guard")).as("run 메타 guard 도 같은 stats").isEqualTo(live.guard());
     assertThat(execution.metadata("abstain")).isEqualTo(true);
     assertThat(execution.metadata("picks")).isEqualTo(0);
@@ -852,6 +859,7 @@ class AdviseJobTest {
     assertThat(execution.metadata("skip.NOTES")).isEqualTo(AdviseJob.H20_SKIP);
     assertThat(execution.metadata("skip.SHADOW_QUANT_BROAD")).isEqualTo(AdviseJob.H20_SKIP);
     assertThat(execution.metadata("skip.SHADOW_NOMEM")).isEqualTo(AdviseJob.H20_SKIP);
+    assertThat(execution.metadata("skip.SHADOW_TOOLS")).isEqualTo(AdviseJob.H20_SKIP);
     assertThat(execution.metadata("horizonDays")).isEqualTo(20);
 
     ArgumentCaptor<SlackMessage> message = ArgumentCaptor.forClass(SlackMessage.class);
@@ -937,8 +945,138 @@ class AdviseJobTest {
     assertThat(headers.getAllValues().get(1).guard()).containsEntry("truncated", 1);
   }
 
+  @Test
+  @DisplayName("도구 섀도(LLM_TOOLS): 기본(꺼짐)이면 SHADOW_TOOLS 를 '도구 섀도 꺼짐' 으로 건너뛰고 실행기를 부르지 않는다")
+  void toolShadowOffSkips() {
+    AdvisorExecution execution = todayExecution();
+    job.execute(execution);
+
+    assertThat(execution.decideStatus()).isEqualTo(AdvisorStatus.SUCCESS);
+    assertThat(execution.metadata("skip.SHADOW_TOOLS")).isEqualTo("도구 섀도 꺼짐");
+    assertThat(execution.steps()).filteredOn(s -> s.name().equals("SHADOW_TOOLS")).extracting(AdvisorExecution.StepResult::status)
+        .containsExactly("SKIPPED");
+    verify(toolRunner, never()).run(any(), any());
+  }
+
+  @Test
+  @DisplayName("도구 섀도: 켜짐·오늘 기준일·구현 빈이 있으면 LIVE 발행 뒤 1회 부르고, 입력은 LIVE 와 같은 기준일·payload·후보·세트·품질·공급자·advice id")
+  void toolShadowRunsAfterPublishForToday() {
+    properties.getShadow().getTools().setEnabled(true);
+    providerOfCall = n -> LlmProvider.CLAUDE;
+    AdvisorExecution execution = todayExecution();
+    job.execute(execution);
+
+    assertThat(execution.decideStatus()).isEqualTo(AdvisorStatus.SUCCESS);
+    ArgumentCaptor<ToolShadowInput> captured = ArgumentCaptor.forClass(ToolShadowInput.class);
+    verify(toolRunner).run(eq(execution), captured.capture());
+    org.mockito.InOrder order = org.mockito.Mockito.inOrder(notifier, toolRunner);
+    order.verify(notifier).publish(any());
+    order.verify(toolRunner).run(any(), any());
+
+    ToolShadowInput input = captured.getValue();
+    assertThat(input.baseDate()).isEqualTo(MarketClock.today());
+    assertThat(input.kind()).isEqualTo(AdviceKind.DAILY);
+    assertThat(input.horizonDays()).isEqualTo(5);
+    assertThat(input.included()).as("LIVE 프롬프트에 실린 후보 전부").hasSize(8)
+        .extracting(kr.hvy.blog.modules.advisor.domain.model.CandidateRow::ticker).startsWith("T00", "T01", "T02");
+    assertThat(input.payload().candidatesIncluded()).isEqualTo(input.included().size());
+    ArgumentCaptor<kr.hvy.blog.modules.advisor.domain.model.PromptInputRow> inputs = ArgumentCaptor.forClass(kr.hvy.blog.modules.advisor.domain.model.PromptInputRow.class);
+    verify(promptInputs).upsert(inputs.capture());
+    assertThat(input.payload().json()).as("LIVE 와 같은 입력").isEqualTo(inputs.getValue().userPayload());
+    assertThat(input.weightSet().weightSetId()).isEqualTo(1L);
+    assertThat(input.market().entryDate()).isEqualTo(LocalDate.of(2026, 9, 14));
+    assertThat(input.dataQuality()).isEqualTo(DataQuality.OK);
+    assertThat(input.liveProvider()).isEqualTo(LlmProvider.CLAUDE);
+    assertThat(input.liveAdviceId()).isEqualTo(843L);
+    assertThat(execution.steps()).filteredOn(s -> s.name().equals("SHADOW_TOOLS")).extracting(AdvisorExecution.StepResult::status)
+        .containsExactly("OK");
+  }
+
+  @Test
+  @DisplayName("도구 섀도: 켜져 있어도 기준일이 오늘이 아니면(수동 재실행) '과거 기준일' 로 건너뛴다 — 도구의 KIS 시점값을 되돌릴 수 없다")
+  void toolShadowSkipsPastBaseDate() {
+    properties.getShadow().getTools().setEnabled(true);
+    AdvisorExecution execution = execution();   // base 2026-09-11
+    job.execute(execution);
+
+    assertThat(execution.decideStatus()).isEqualTo(AdvisorStatus.SUCCESS);
+    assertThat(execution.metadata("skip.SHADOW_TOOLS")).isEqualTo("과거 기준일 — 도구 시점값 재현 불가");
+    verify(toolRunner, never()).run(any(), any());
+  }
+
+  @Test
+  @DisplayName("도구 섀도: 켜짐·오늘이어도 구현 빈이 없으면 '도구 섀도 구현 없음' 으로 건너뛴다")
+  void toolShadowSkipsWithoutRunnerBean() {
+    properties.getShadow().getTools().setEnabled(true);
+    when(toolProvider.getIfAvailable()).thenReturn(null);
+    AdvisorExecution execution = todayExecution();
+    job.execute(execution);
+
+    assertThat(execution.decideStatus()).isEqualTo(AdvisorStatus.SUCCESS);
+    assertThat(execution.metadata("skip.SHADOW_TOOLS")).isEqualTo("도구 섀도 구현 없음");
+  }
+
+  @Test
+  @DisplayName("도구 섀도: 실행기가 예외를 던져도 격리 단계라 LIVE 는 저장·발행되고 run 만 PARTIAL")
+  void toolShadowFailureIsIsolated() {
+    properties.getShadow().getTools().setEnabled(true);
+    org.mockito.Mockito.doThrow(new IllegalStateException("도구 호출 실패")).when(toolRunner).run(any(), any());
+    AdvisorExecution execution = todayExecution();
+    job.execute(execution);
+
+    assertThat(execution.decideStatus()).isEqualTo(AdvisorStatus.PARTIAL);
+    assertThat(execution.failures()).extracting(AdvisorExecution.Failure::target).contains("STEP:SHADOW_TOOLS");
+    assertThat(execution.steps()).filteredOn(s -> s.name().equals("SHADOW_TOOLS")).extracting(AdvisorExecution.StepResult::status)
+        .containsExactly("FAILED");
+    assertThat(execution.metadata("adviceId")).isEqualTo(843L);
+    verify(notifier).publish(any(SlackMessage.class));
+    verify(adviceWriter).markPublished(eq(843L), any());
+  }
+
+  @Test
+  @DisplayName("근거 비율(기록 전용): 활성 세트로 계산해 run 메타 evidence·LIVE guard_json.evidence·Slack 데이터 줄에 남기고 픽은 그대로다")
+  void evidenceRecordedInMetaGuardAndSlack() {
+    when(weightSets.find(1L)).thenReturn(Optional.of(WeightSet.builder().weightSetId(1L).source(WeightSetSource.WEEKLY).active(true).weights(List.of(
+        SignalWeightRow.builder().signalCode("MOM_20D").baseWeight(0.12).multiplier(0).weight(0).enabled(true).icMean(-0.02).nDays(120).build(),
+        SignalWeightRow.builder().signalCode("FOREIGN_FLOW").baseWeight(0.12).multiplier(0.5).weight(0.12).enabled(true).icMean(0.01).nDays(120).build(),
+        SignalWeightRow.builder().signalCode("VALUE_RANK").baseWeight(0.05).multiplier(1).weight(0.05).enabled(true).build())).build()));
+    AdvisorExecution execution = execution();
+    job.execute(execution);
+
+    @SuppressWarnings("unchecked")
+    Map<String, Object> evidence = (Map<String, Object>) execution.metadata("evidence");
+    // 대상 = MOM_20D·FOREIGN_FLOW (VALUE_RANK 는 IC 없음) → (0.12×0 + 0.12×0.5) / 0.24 = 0.25
+    assertThat((Double) evidence.get("ratio")).isCloseTo(0.25, org.assertj.core.api.Assertions.within(1e-12));
+    assertThat(evidence).containsEntry("validated", 2).containsEntry("zeroed", 1).containsEntry("weightSetId", 1L);
+
+    ArgumentCaptor<AdviceHeader> headers = ArgumentCaptor.forClass(AdviceHeader.class);
+    verify(adviceWriter, org.mockito.Mockito.times(2)).insertHeader(headers.capture());
+    AdviceHeader live = headers.getAllValues().get(1);
+    assertThat(live.guard()).containsEntry("evidence", evidence);
+    assertThat(headers.getAllValues().get(0).guard()).as("정량 섀도에는 없다").isNull();
+    @SuppressWarnings("unchecked")
+    ArgumentCaptor<List<PickRow>> picks = ArgumentCaptor.forClass(List.class);
+    verify(adviceWriter, org.mockito.Mockito.times(2)).insertPicks(anyLong(), picks.capture());
+    assertThat(picks.getAllValues().get(1)).as("기록만 — 픽은 그대로").extracting(PickRow::ticker).containsExactly("T00", "T01", "T02");
+
+    ArgumentCaptor<SlackMessage> published = ArgumentCaptor.forClass(SlackMessage.class);
+    verify(notifier).publish(published.capture());
+    assertThat(published.getValue().toBlocks().toString()).contains("*근거 비율*  0.25 · 검증 시그널 2개 중 1개 배수 0");
+  }
+
   private AdvisorExecution execution() {
     AdvisorRun run = AdvisorRun.builder().runId(1284L).jobType(AdvisorJobType.ADVISE).triggerType(AdvisorTriggerType.SCHEDULER).baseDate(base).build();
     return new AdvisorExecution(run, base, properties);
+  }
+
+  /**
+   * 기준일 = 오늘(KST) 실행. 도구 섀도는 오늘 기준일에서만 돌므로 시장 특징·스크리닝 스텁을 오늘 날짜로도 건다(픽스처 내용은 base 와 같다).
+   */
+  private AdvisorExecution todayExecution() {
+    LocalDate today = MarketClock.today();
+    when(marketFeatures.features(today)).thenReturn(AdvicePromptBuilderTest.market());
+    when(screening.screen(today)).thenReturn(AdvicePromptBuilderTest.screening(8));
+    AdvisorRun run = AdvisorRun.builder().runId(1284L).jobType(AdvisorJobType.ADVISE).triggerType(AdvisorTriggerType.SCHEDULER).baseDate(today).build();
+    return new AdvisorExecution(run, today, properties);
   }
 }

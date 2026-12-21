@@ -14,7 +14,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
 /**
- * 구조화 출력 스키마 5종(Advice·MorningAdvice·LongTermNarrative·Lesson·Note)이 공급자 제약을 지키는지 고정한다(2026-12-21).
+ * 구조화 출력 스키마 6종(Advice·MorningAdvice·LongTermNarrative·Lesson·Note·ToolVeto)이 공급자 제약을 지키는지 고정한다(2026-12-21).
  * <p>
  * 같은 스키마를 Claude(1순위, output_config.format)와 OpenAI(폴백, strict json_schema)에 그대로 보내므로 둘의 교집합을 지켜야 한다. Claude 규칙
  * (platform.claude.com 구조화 출력 스키마 규칙): anyOf 는 type·properties 와 같은 노드에 둘 수 없고, 수치·문자열 길이·배열 크기 제약과 oneOf·not 은 400,
@@ -34,7 +34,7 @@ class AdvisorSchemaConstraintTest {
   record Count(int unions, int optionals) {
   }
 
-  /** 운영 팩토리 5종 — 후보·섹터·뉴스가 있는 경우와 빈 경우(자유 문자열·nullable 문자열 분기)를 모두 */
+  /** 운영 팩토리 6종 — 후보·섹터·뉴스가 있는 경우와 빈 경우(자유 문자열·nullable 문자열 분기)를 모두 */
   static Stream<Arguments> schemas() {
     List<String> tickers = List.of("005930", "000660");
     List<String> sectors = List.of("G25", "G45");
@@ -47,7 +47,9 @@ class AdvisorSchemaConstraintTest {
         Arguments.of("Lesson", LessonSchemaFactory.schemaJson(sectors)),
         Arguments.of("Lesson(섹터 없음)", LessonSchemaFactory.schemaJson(List.of())),
         Arguments.of("Note", NoteSchemaFactory.schemaJson(tickers, sectors)),
-        Arguments.of("Note(섹터 없음)", NoteSchemaFactory.schemaJson(tickers, List.of())));
+        Arguments.of("Note(섹터 없음)", NoteSchemaFactory.schemaJson(tickers, List.of())),
+        Arguments.of("ToolVeto", ToolVetoSchemaFactory.schemaJson(tickers, List.of("corporateEvents", "investOpinions", "loanTransactions", "marketStats"))),
+        Arguments.of("ToolVeto(DB 도구만)", ToolVetoSchemaFactory.schemaJson(tickers, List.of("marketStats"))));
   }
 
   @ParameterizedTest(name = "{0}")

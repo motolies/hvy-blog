@@ -20,7 +20,7 @@ final class McpFields {
   static final Map<String, String> COLUMNS = Map.ofEntries(
       Map.entry("tb_advisor_candidate", "advice_id, ticker, quant_rank, quant_score, stock_name, market_type, bench_index_code, sector_code, sector_name, signal_json, feature_json, applied_lesson_ids, ref_raw_close, ref_adj_close"),
       Map.entry("tb_advisor_pick", "advice_id, ticker, pick_rank, direction, conviction, thesis, risk_note, cited_json, cited_news, action, action_reason"),
-      Map.entry("tb_advisor_candidate_score", "advice_id, ticker, horizon_days, stage, status, entry_date, entry_price, exit_date, exit_price, ret, dividend_ret, bench_ret, excess_ret, cost_adj_excess, scored_at"),
+      Map.entry("tb_advisor_candidate_score", "advice_id, ticker, horizon_days, stage, status, entry_date, entry_price, exit_date, exit_price, ret, dividend_ret, bench_ret, excess_ret, cost_adj_excess, scored_at, bench_eq_ret, excess_eq_ret"),
       Map.entry("tb_advisor_call_score", "advice_id, subject_type, subject_code, horizon_days, stage, status, predicted, p_up, base_value, exit_value, actual_ret, bench_ret, band, actual_dir, hit, brier, event_date, scored_at"),
       Map.entry("tb_advisor_signal_ic_daily", "signal_code, trade_date, horizon_days, rank_ic, n, computed_at"),
       Map.entry("tb_advisor_intraday_check", "check_id, advice_id, run_id, checked_at, index_json, pick_json, agreement_ratio, verdict, comment, created_at"),

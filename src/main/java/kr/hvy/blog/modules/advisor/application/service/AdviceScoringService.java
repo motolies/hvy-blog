@@ -30,6 +30,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  * <ul>
  *   <li>종목: 진입 = 기준일 다음 영업일 수정 시가, 청산 = h번째 영업일 수정 종가(뷰 재조회), 벤치마크 = 소속 시장 지수 같은 규약(시가→종가), β=1</li>
  *   <li>배당락(DIVIDEND, 계수 없음)은 현금배당/진입일 원주가를 가산. 비용(왕복 bp)은 보고 전용 컬럼</li>
+ *   <li>동일가중 벤치(2026-12-21, 보고 전용): 기준일 시점 KOSPI200 구성 종목의 같은 구간 수익률 중앙값 → bench_eq_ret·excess_eq_ret — {@link #CANDIDATE_SQL}</li>
  *   <li>청산일 행이 없으면 구간 마지막 거래일 종가로 청산: 상폐면 DELISTED, 아니면 SUSPENDED — 학습에 포함(빼면 낙관 편향)</li>
  *   <li>국면: close-to-close, 밴드 = band-sigma × σ_1d × √h(h=5 면 σ_5d), NEUTRAL 은 밴드 안이 적중, Brier 는 부호 기준</li>
  *   <li>섹터: 업종 지수(tb_stock_index_daily 에 섹터 코드가 있으면) 아니면 MV 동일가중 등락 합, 시장 지수 대비 초과 > 0 이 적중</li>
@@ -41,12 +42,52 @@ import org.springframework.transaction.support.TransactionTemplate;
 @Service
 public class AdviceScoringService {
 
+  /**
+   * 동일가중 벤치의 최소 유효 종목 수. KOSPI200 정원(200)의 절반이다.
+   * <ul>
+   *   <li>청산일 가격이 일부만 적재된 상태(수집 지연·부분 실패)에서 잠정 채점이 돌면 중앙값이 "먼저 적재된 종목" 이라는 비무작위 부분집합에서 나온다 —
+   *       절반 미만이면 값을 내지 않고 NULL 로 둔다(확정 재채점이 같은 SQL 로 다시 채운다)</li>
+   *   <li>구성 이력(tb_stock_master_history)이 시작되기 전(운영 ≈ 2026-09 이전) 기준일은 구성 종목이 0개라 자연히 NULL 이다</li>
+   *   <li>n ≥ 100 이면 중앙값의 표준오차(≈ 1.25·σ/√n)가 종목 간 수익률 분산 σ 의 1/8 이하라 픽 1건의 초과수익 비교에 쓰기에 충분하다</li>
+   * </ul>
+   * 근거 있는 최적값이 아니라 데이터 결손 차단용 하한이다. SQL 에는 :eqMinMembers 로 넘긴다(테스트가 경계 99/100 을 고정).
+   */
+  static final int EQ_BENCH_MIN_MEMBERS = 100;
+
+  /**
+   * 후보 채점 SQL. 후보 1행마다 진입(D+1 수정 시가)·청산(D+h 수정 종가)·지수 벤치·배당을 붙이고, 판단 1건당 1개인 동일가중 벤치(eq)를 CROSS JOIN 한다.
+   * <p>
+   * eq CTE(2026-12-21): 판단 기준일 시점(PIT) KOSPI200 구성 종목 — 마스터 SCD2 이력의 기준일 행([valid_from, valid_to) 반열림)이 is_kospi200 인 종목.
+   * ThemeStrengthService.THEME_SQL·FeatureSql(is_kospi200 → CandidateScreeningService.PICK_FILTER)과 같은 조인이라 "후보가 뽑힌 모집단" 과 같은 정의다.
+   * 테마 블록과 달리 kospi200_sector 유무로 거르지 않는다(전 구성 종목). 수익률은 후보와 같은 규약 — 진입일 수정 시가 → 청산일 수정 종가에 같은 구간 현금배당/진입일
+   * 원주가를 더한다(후보 ret 가 배당을 포함하므로 벤치도 포함해야 초과가 대칭이다). 진입가(&gt; 0)·청산가가 둘 다 있는 종목만 세고, 그 수가
+   * {@link #EQ_BENCH_MIN_MEMBERS} 미만이면 NULL. 진입가 &gt; 0 조건은 결측 제외이자 가드다 — PG 는 double 0 나눗셈도 오류라 시가 0 인 구성 종목 하나가
+   * 판단 전체의 채점(후보·콜 한 트랜잭션)을 실패시킨다.
+   * <p>
+   * 한계: (1) 후보는 청산일 거래정지·상폐면 구간 마지막 종가로 채점(SUSPENDED·DELISTED)하지만 벤치는 그런 구성 종목을 뺀다 — 급락 후 정지 종목이 빠져 벤치가
+   * 약간 높게(초과가 약간 낮게) 나올 수 있다. (2) 기존 지수 벤치(bench_ret)는 가격지수라 배당이 없다 — excess_ret 과 excess_eq_ret 의 배당 처리 차이는
+   * 이 비대칭에서 온다. (3) 구성 이력 시작 전 기준일은 채울 수 없다.
+   */
   private static final String CANDIDATE_SQL = """
       WITH cal AS (SELECT trade_date, ROW_NUMBER() OVER (ORDER BY trade_date) AS rn FROM vw_stock_market_calendar),
       base AS (SELECT rn FROM cal WHERE trade_date = :baseDate),
       win AS (
           SELECT c1.trade_date AS entry_date, ch.trade_date AS exit_date
           FROM base b JOIN cal c1 ON c1.rn = b.rn + 1 JOIN cal ch ON ch.rn = b.rn + :h
+      ),
+      -- 동일가중 벤치(2026-12-21): 기준일 시점 KOSPI200 구성 종목의 같은 구간 수익률 중앙값. 유효 종목이 :eqMinMembers 미만이면 NULL
+      eq AS (
+          SELECT CASE WHEN COUNT(r.ret) >= :eqMinMembers THEN PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY r.ret) END AS bench_eq_ret
+          FROM (SELECT ex.adj_close / en.adj_open - 1
+                       + CASE WHEN en.raw_close > 0 THEN COALESCE(mdiv.cash, 0)::double precision / en.raw_close::double precision ELSE 0 END AS ret
+                FROM win w
+                         JOIN tb_stock_master_history mh ON mh.valid_from <= :baseDate AND (mh.valid_to IS NULL OR mh.valid_to > :baseDate)
+                                                        AND mh.is_kospi200
+                         JOIN vw_stock_daily_price_adj en ON en.ticker = mh.ticker AND en.trade_date = w.entry_date AND en.adj_open > 0
+                         JOIN vw_stock_daily_price_adj ex ON ex.ticker = mh.ticker AND ex.trade_date = w.exit_date
+                         LEFT JOIN LATERAL (SELECT SUM(ca.cash_amount) AS cash FROM tb_stock_corporate_action ca
+                                            WHERE ca.ticker = mh.ticker AND ca.action_type = 'DIVIDEND'
+                                              AND ca.effective_date > w.entry_date AND ca.effective_date <= w.exit_date) mdiv ON TRUE) r
       )
       SELECT c.ticker, c.bench_index_code, w.entry_date, w.exit_date,
              e.adj_open AS entry_price, x.adj_close AS exit_price,
@@ -54,9 +95,11 @@ public class AdviceScoringService {
              ie.open_price AS bench_entry, ix.close_price AS bench_exit,
              raw_e.close_price AS raw_entry_close,
              COALESCE(div.cash, 0) AS dividend_cash,
-             m.is_active, m.delisting_date
+             m.is_active, m.delisting_date,
+             eq.bench_eq_ret
       FROM tb_advisor_candidate c
                CROSS JOIN win w
+               CROSS JOIN eq
                JOIN tb_stock_master m ON m.ticker = c.ticker
                LEFT JOIN vw_stock_daily_price_adj e ON e.ticker = c.ticker AND e.trade_date = w.entry_date
                LEFT JOIN vw_stock_daily_price_adj x ON x.ticker = c.ticker AND x.trade_date = w.exit_date
@@ -185,10 +228,12 @@ public class AdviceScoringService {
 
   /**
    * 후보 전부의 채점 행. 캘린더에 청산일이 없으면(미도래) 빈 목록.
+   * excess_eq_ret = ret − bench_eq_ret (둘 중 하나라도 없으면 null) — 모든 호라이즌·변형·종류가 이 경로라 같은 방식으로 채워진다.
    */
   List<CandidateScoreRow> candidateScores(AdviceHeader advice, int h, ScoreStage stage) {
     double cost = properties.getScoring().getCostBps() / 10_000.0;
-    return jdbc.query(CANDIDATE_SQL, Map.of("baseDate", advice.baseDate(), "h", h, "adviceId", advice.adviceId()), (rs, i) -> {
+    Map<String, Object> params = Map.of("baseDate", advice.baseDate(), "h", h, "adviceId", advice.adviceId(), "eqMinMembers", EQ_BENCH_MIN_MEMBERS);
+    return jdbc.query(CANDIDATE_SQL, params, (rs, i) -> {
       LocalDate entryDate = rs.getObject("entry_date", LocalDate.class);
       LocalDate exitDate = rs.getObject("exit_date", LocalDate.class);
       Double entry = nullable(rs.getObject("entry_price"));
@@ -201,6 +246,7 @@ public class AdviceScoringService {
       double dividendCash = rs.getDouble("dividend_cash");
       boolean active = rs.getBoolean("is_active");
       LocalDate delisting = rs.getObject("delisting_date", LocalDate.class);
+      Double benchEq = nullable(rs.getObject("bench_eq_ret"));
 
       ScoreStatus status = ScoreStatus.SCORED;
       LocalDate effectiveExit = exitDate;
@@ -219,10 +265,12 @@ public class AdviceScoringService {
       Double ret = status == ScoreStatus.MISSING ? null : exit / entry - 1 + dividendRet;
       Double bench = benchEntry != null && benchEntry > 0 && benchExit != null ? benchExit / benchEntry - 1 : null;
       Double excess = ret != null && bench != null ? ret - bench : null;
+      Double excessEq = ret != null && benchEq != null ? ret - benchEq : null;
       return CandidateScoreRow.builder()
           .adviceId(advice.adviceId()).ticker(rs.getString("ticker")).horizonDays(h).stage(stage).status(status)
           .entryDate(entryDate).entryPrice(entry).exitDate(effectiveExit).exitPrice(status == ScoreStatus.MISSING ? null : exit)
           .ret(ret).dividendRet(dividendRet).benchRet(bench).excessRet(excess).costAdjExcess(excess == null ? null : excess - cost)
+          .benchEqRet(benchEq).excessEqRet(excessEq)
           .build();
     });
   }

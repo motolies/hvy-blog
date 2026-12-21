@@ -103,9 +103,9 @@ class AdvisorSchemaPgTest {
   }
 
   @Test
-  @DisplayName("advisor 스키마는 tb_advisor_ 접두 테이블 15개를 만들고 stock 25개는 그대로다")
+  @DisplayName("advisor 스키마는 tb_advisor_ 접두 테이블 16개(2026-12-21 tb_advisor_tool_call 추가)를 만들고 stock 25개는 그대로다")
   void schemaCreatesAdvisorTables() {
-    assertThat(count("tb\\_advisor\\_%")).isEqualTo(15);
+    assertThat(count("tb\\_advisor\\_%")).isEqualTo(16);
     assertThat(count("tb\\_stock\\_%")).isEqualTo(25);
   }
 
@@ -322,6 +322,33 @@ class AdvisorSchemaPgTest {
     assertThat(read.userPayload()).contains("2026-09-11");
     assertThat(read.rawOutput()).isNull();
     assertThat(promptInputs.deleteOlderThan(180)).isZero();
+  }
+
+  @Test
+  @DisplayName("2026-12-21 마이그레이션 2개는 적용된 스키마에 재실행해도 안전하다 — 채점 동일가중 컬럼은 NULL 허용, 도구 호출 기록은 (run, variant, seq) PK·run 삭제 시 함께 삭제")
+  void adviceQualityMigrationsAreIdempotent() throws Exception {
+    for (String file : List.of("db/migrate/20261221_01_candidate_score_eq_bench.sql", "db/migrate/20261221_02_advisor_tool_call.sql")) {
+      String script;
+      try (var in = getClass().getClassLoader().getResourceAsStream(file)) {
+        assertThat(in).as(file).isNotNull();
+        script = new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
+      }
+      jdbc.execute(script);
+      jdbc.execute(script);
+    }
+    assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.columns WHERE table_name = 'tb_advisor_candidate_score' "
+        + "AND column_name IN ('bench_eq_ret', 'excess_eq_ret') AND is_nullable = 'YES' AND data_type = 'double precision'", Integer.class)).isEqualTo(2);
+    assertThat(count("tb\\_advisor\\_%")).as("재실행해도 테이블이 늘지 않는다").isEqualTo(16);
+
+    long runId = insertRun("ADVISE", "SUCCESS");
+    jdbc.update("INSERT INTO tb_advisor_tool_call (run_id, variant, seq, tool_name, args_json, result_json, latency_ms) "
+        + "VALUES (?, 'LLM_TOOLS', 1, 'marketStats', '{\"tickers\":[\"005930\"]}'::jsonb, '{\"rows\":[]}'::jsonb, 12)", runId);
+    assertThatThrownBy(() -> jdbc.update("INSERT INTO tb_advisor_tool_call (run_id, variant, seq, tool_name) VALUES (?, 'LLM_TOOLS', 1, 'corporateEvents')", runId))
+        .as("같은 run·변형·순번은 하나").isInstanceOf(DataIntegrityViolationException.class);
+    jdbc.update("INSERT INTO tb_advisor_tool_call (run_id, variant, seq, tool_name, error_code) VALUES (?, 'LLM_TOOLS', 2, 'investOpinions', 'CALL_LIMIT')", runId);
+    assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_advisor_tool_call WHERE run_id = ? AND created_at IS NOT NULL", Integer.class, runId)).isEqualTo(2);
+    jdbc.update("DELETE FROM tb_advisor_run WHERE run_id = ?", runId);
+    assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM tb_advisor_tool_call", Integer.class)).as("run 삭제 시 함께 삭제").isZero();
   }
 
   private int count(String pattern) {

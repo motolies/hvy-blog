@@ -410,6 +410,57 @@ class AdvisorScreeningPgTest {
         .isInstanceOf(IllegalArgumentException.class);
   }
 
+  @Test
+  @DisplayName("주간 변동 상한(2026-12-21): WEEKLY 는 같은 호라이즌 활성 세트의 배수 ±0.25 로 자르고 note·reason 에 남긴다. BACKFILL·step 0·h=20 의 DAILY 폴백은 상한 없음")
+  void weeklyStepCapAgainstSameHorizonActiveSet() {
+    LocalDate to = DATES.get(24);
+    icService.computeAndStore(DATES.getFirst(), BASE, 5);
+    icService.computeAndStore(DATES.getFirst(), BASE, 20);
+    WeightSetRepository repo = new WeightSetRepository(jdbc);
+    long seedId = repo.active(5).orElseThrow().weightSetId();
+    Long previousId = null;
+    try {
+      WeightSet backfill = icService.proposeWeightSet(to, WeightSetSource.BACKFILL, null).orElseThrow();
+      assertThat(backfill.byCode().get("MOM_20D").multiplier()).as("SEED(IC 미검증)에서 출발 — 상한 없이 2.0").isEqualTo(2.0);
+      // 직전 활성 세트: 같은 IC 로 만든 BACKFILL 세트에서 MOM_20D 배수만 1.0 — IC 로 검증된 행(icMean·nDays 있음)이다
+      WeightSet previous = backfill.toBuilder().source(WeightSetSource.WEEKLY).weights(backfill.weights().stream()
+          .map(w -> w.signalCode().equals("MOM_20D") ? w.toBuilder().multiplier(1.0).build() : w).toList()).build();
+      previousId = repo.insert(previous, true);
+
+      WeightSet weekly = icService.proposeWeightSet(to, WeightSetSource.WEEKLY, null).orElseThrow();
+      SignalWeightRow mom = weekly.byCode().get("MOM_20D");
+      assertThat(mom.multiplier()).as("목표 2.0, 직전 1.0 → 1.25").isEqualTo(1.25);
+      assertThat(mom.note()).as("시드 설명 뒤에 상한 문구").isEqualTo("20일 모멘텀 | 주간 변동 상한 ±0.25: 목표 m 2.000 → 1.250 (직전 1.000)");
+      assertThat(weekly.byCode().get("FOREIGN_FLOW").note()).as("상한에 안 걸린 시그널은 시드 설명 그대로")
+          .isEqualTo(backfill.byCode().get("FOREIGN_FLOW").note()).doesNotContain("주간 변동 상한");
+      assertThat(weekly.byCode().get("FOREIGN_FLOW").multiplier()).as("직전과 목표가 같으면 그대로").isEqualTo(2.0);
+      assertThat(weekly.reason()).isEqualTo("WEEKLY IC 창 120일, n_eff 1.0 · 주간 변동 상한 ±0.25 1개: MOM_20D");
+      double sum = weekly.weights().stream().filter(SignalWeightRow::enabled).mapToDouble(SignalWeightRow::weight).sum();
+      double baseSum = SignalCode.scorable().stream().mapToDouble(SignalCode::getBaseWeight).sum();
+      assertThat(sum).as("상한 뒤에도 Σweight = Σbase").isCloseTo(baseSum, org.assertj.core.data.Offset.offset(1e-5));
+
+      assertThat(icService.proposeWeightSet(to, WeightSetSource.BACKFILL, null).orElseThrow().byCode().get("MOM_20D").multiplier())
+          .as("BACKFILL 은 재기준화 — 상한 없음").isEqualTo(2.0);
+      properties.getIc().setMaxMultiplierStep(0);
+      WeightSet off = icService.proposeWeightSet(to, WeightSetSource.WEEKLY, null).orElseThrow();
+      assertThat(off.byCode().get("MOM_20D").multiplier()).as("step 0 = 비활성").isEqualTo(2.0);
+      assertThat(off.reason()).isEqualTo("WEEKLY IC 창 120일, n_eff 1.0");
+      properties.getIc().setMaxMultiplierStep(0.25);
+
+      properties.getIc().setMinNEff(0);
+      WeightSet h20 = icService.proposeWeightSet(20, DATES.get(9), WeightSetSource.WEEKLY, null).orElseThrow();
+      assertThat(h20.byCode().get("MOM_20D").multiplier()).as("h=20 활성 세트가 없어 DAILY(배수 1.0) 로 폴백 — 다른 호라이즌 배수라 상한 없음")
+          .isCloseTo(1 + 0.5 / 24.5 * (1 / 0.03 - 1), org.assertj.core.data.Offset.offset(1e-5));
+      assertThat(h20.reason()).doesNotContain("상한");
+    } finally {
+      repo.activate(seedId);
+      if (previousId != null) {
+        jdbc.update("DELETE FROM tb_advisor_signal_weight WHERE weight_set_id = ?", previousId);
+        jdbc.update("DELETE FROM tb_advisor_weight_set WHERE weight_set_id = ?", previousId);
+      }
+    }
+  }
+
   /** 세트 안 시그널의 IC 일수 */
   private static Integer byCodeNDays(WeightSet set, String code) {
     return set.byCode().get(code).nDays();

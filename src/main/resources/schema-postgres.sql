@@ -44,6 +44,7 @@ DROP TABLE IF EXISTS tb_api_log CASCADE;
 DROP TABLE IF EXISTS shedlock CASCADE;
 
 -- AI 시장 판단(advisor) 모듈 (생성 역순, 2026-09-13). stock 과는 FK 가 없고 ticker 는 값 참조
+DROP TABLE IF EXISTS tb_advisor_tool_call CASCADE;
 DROP TABLE IF EXISTS tb_advisor_pick_note CASCADE;
 DROP TABLE IF EXISTS tb_advisor_chat CASCADE;
 DROP TABLE IF EXISTS tb_advisor_prompt_input CASCADE;
@@ -2013,7 +2014,7 @@ COMMENT ON COLUMN tb_advisor_advice.advice_id          IS '판단 식별자';
 COMMENT ON COLUMN tb_advisor_advice.run_id             IS '생성한 run';
 COMMENT ON COLUMN tb_advisor_advice.base_date          IS '판단 기준 거래일 (특징은 이 날짜 이하만 사용)';
 COMMENT ON COLUMN tb_advisor_advice.advice_kind        IS '판단 종류: DAILY 19:30 일일 | MORNING 07:40 아침 재판정(저녁과 같은 base_date·창) | H20 | H60 | H180 | ADHOC 채팅 수시 판단 (AdviceKind)';
-COMMENT ON COLUMN tb_advisor_advice.variant            IS '변형: LIVE 발행본 | QUANT_TOPN 정량 top-N 섀도(LLM 없음) | QUANT_TOPN_BROAD 픽 유니버스 제한 없는 정량 섀도 | LLM_NOMEM 메모리 없는 LLM 섀도 | LLM_NONEWS 뉴스 없는 LLM 섀도';
+COMMENT ON COLUMN tb_advisor_advice.variant            IS '변형: LIVE 발행본 | QUANT_TOPN 정량 top-N 섀도(LLM 없음) | QUANT_TOPN_BROAD 픽 유니버스 제한 없는 정량 섀도 | LLM_NOMEM 메모리 없는 LLM 섀도 | LLM_NONEWS 뉴스 없는 LLM 섀도 | LLM_TOOLS 도구를 쓰는 LLM 제외 판단 섀도(2026-12-21, 남긴 후보 = LONG 0.55 픽·뺀 후보 = diff_json.drop)';
 COMMENT ON COLUMN tb_advisor_advice.horizon_days       IS '결정 호라이즌(거래일): DAILY·MORNING·ADHOC 5, H20 20(M7), H60 60, H180 180 — ScoreJob 이 이 창으로 채점';
 COMMENT ON COLUMN tb_advisor_advice.regime_code        IS '시장 국면: RISK_ON | NEUTRAL | RISK_OFF';
 COMMENT ON COLUMN tb_advisor_advice.kospi_dir          IS 'KOSPI 5일 방향 예측: UP | NEUTRAL | DOWN';
@@ -2041,7 +2042,7 @@ COMMENT ON COLUMN tb_advisor_advice.memory_json        IS '프롬프트에 실�
 COMMENT ON COLUMN tb_advisor_advice.published_at       IS 'Slack 발행 시각 (NULL = 미발행)';
 COMMENT ON COLUMN tb_advisor_advice.created_at         IS '생성일시';
 COMMENT ON COLUMN tb_advisor_advice.parent_advice_id   IS '아침 재판정(MORNING)이 다시 본 원 저녁 판단(DAILY LIVE) advice_id. 그 밖의 종류는 NULL (M4, 2026-09-25)';
-COMMENT ON COLUMN tb_advisor_advice.diff_json          IS '아침 재판정의 저녁 대비 조치 {parentAdviceId, keep:[{ticker,reason}], add:[…], drop:[{ticker,reason,direction,conviction}], triggers:{gap,sector,caution,any,…}, usDate}. 트리거는 호출 여부가 아니라 사후 분석(트리거일/비트리거일)용';
+COMMENT ON COLUMN tb_advisor_advice.diff_json          IS '아침 재판정의 저녁 대비 조치 {parentAdviceId, keep:[{ticker,reason}], add:[…], drop:[{ticker,reason,direction,conviction}], triggers:{gap,sector,caution,any,…}, usDate}. 트리거는 호출 여부가 아니라 사후 분석(트리거일/비트리거일)용. LLM_TOOLS 섀도(2026-12-21)는 drop:[{ticker,reason}] — 도구 판단이 뺀 후보(남긴 후보는 전부 픽)';
 COMMENT ON COLUMN tb_advisor_advice.regime_json        IS '합성 국면 스냅샷 (M6, 2026-09-25): {indexCode, tradeDate, trend, trendScore, vol LOW|NORMAL|HIGH|UNKNOWN, volPct(σ20 의 기준일 이전 최대 5년 분포 백분위), sigma20, volHistoryDays, policy{version,longMax,convictionCap}, themes[{code,name,members,rs5,rs20,rs60,rsEq5,rsEq20,rsEq60,breadth,strength,basis,leaders}]} — basis EQ(2026-10-16~, advice-v11)면 strength 는 rsEq20/rsEq60(동일가중 벤치) 기준, basis·name·rsEq 가 없는 행은 KOSPI 대비 rs20/rs60 기준. policy.version 이 regime-policy-v1 인 행(2026-09-27 이전)은 policy.avoidMax 도 있다 — v2 는 매수 전용이라 없다. DAILY·ADHOC·H20 LIVE 와 LLM 섀도에 저장(H20 의 policy 는 advisor.h20 픽 상한으로 재계산), H60·H180 은 맥락 스냅샷(규칙 선택이라 policy NULL, M8), MORNING·QUANT 섀도·M6 이전 행은 NULL';
 
 CREATE INDEX IF NOT EXISTS idx_advisor_advice_run ON tb_advisor_advice (run_id);
@@ -2137,6 +2138,8 @@ CREATE TABLE IF NOT EXISTS tb_advisor_candidate_score
     excess_ret      DOUBLE PRECISION          DEFAULT NULL,
     cost_adj_excess DOUBLE PRECISION          DEFAULT NULL,
     scored_at       TIMESTAMPTZ(6)   NOT NULL DEFAULT NOW(),
+    bench_eq_ret    DOUBLE PRECISION          DEFAULT NULL,
+    excess_eq_ret   DOUBLE PRECISION          DEFAULT NULL,
     CONSTRAINT pk_advisor_candidate_score PRIMARY KEY (advice_id, ticker, horizon_days),
     CONSTRAINT fk_advisor_candidate_score FOREIGN KEY (advice_id, ticker)
         REFERENCES tb_advisor_candidate (advice_id, ticker) ON DELETE CASCADE
@@ -2158,6 +2161,8 @@ COMMENT ON COLUMN tb_advisor_candidate_score.bench_ret       IS '벤치마크(�
 COMMENT ON COLUMN tb_advisor_candidate_score.excess_ret      IS 'ret − bench_ret (학습·KPI 는 이 값)';
 COMMENT ON COLUMN tb_advisor_candidate_score.cost_adj_excess IS 'excess_ret − 왕복 비용(advisor.scoring.cost-bps). 보고 전용';
 COMMENT ON COLUMN tb_advisor_candidate_score.scored_at       IS '채점 시각';
+COMMENT ON COLUMN tb_advisor_candidate_score.bench_eq_ret    IS '동일가중 벤치마크 수익률 = 기준일 시점(PIT) KOSPI200 구성 종목의 같은 구간(진입일 수정 시가 → 청산일 수정 종가) 수익률 중앙값 (2026-12-21~, 이전 행 NULL)';
+COMMENT ON COLUMN tb_advisor_candidate_score.excess_eq_ret   IS 'ret − bench_eq_ret. 보고·비교 전용 — 학습·IC 는 excess_ret (2026-12-21~, 이전 행 NULL)';
 
 CREATE INDEX IF NOT EXISTS idx_advisor_candidate_score_stage ON tb_advisor_candidate_score (stage, exit_date);
 
@@ -2495,6 +2500,37 @@ CREATE INDEX IF NOT EXISTS idx_advisor_pick_note_final ON tb_advisor_pick_note (
 CREATE INDEX IF NOT EXISTS idx_advisor_pick_note_advice ON tb_advisor_pick_note (advice_id, ticker, noted_at);
 
 -- =============================================
+-- 10. 판단 LLM 도구 호출 기록 (LLM_TOOLS 섀도, 2026-12-21). 호출 1건 = 1행, 인자·응답 전문 — KIS 성공 응답은 다른 곳에 남지 않으므로 재현의 유일한 근거다.
+--     run 이 지워지면 함께 지운다(tb_advisor_prompt_input 과 같은 FK). created_at 인덱스는 보존 기간 정리용.
+-- =============================================
+CREATE TABLE IF NOT EXISTS tb_advisor_tool_call
+(
+    run_id      BIGINT         NOT NULL REFERENCES tb_advisor_run (run_id) ON DELETE CASCADE,
+    variant     VARCHAR(20)    NOT NULL,
+    seq         INTEGER        NOT NULL,
+    tool_name   VARCHAR(60)    NOT NULL,
+    args_json   JSONB                   DEFAULT NULL,
+    result_json JSONB                   DEFAULT NULL,
+    error_code  VARCHAR(40)             DEFAULT NULL,
+    latency_ms  INTEGER                 DEFAULT NULL,
+    created_at  TIMESTAMPTZ(6) NOT NULL DEFAULT NOW(),
+    CONSTRAINT pk_advisor_tool_call PRIMARY KEY (run_id, variant, seq)
+);
+
+COMMENT ON TABLE  tb_advisor_tool_call             IS '판단 LLM 의 도구 호출 인자·응답 전문 (재현용, LLM_TOOLS 섀도 2026-12-21). 호출 1건 = 1행';
+COMMENT ON COLUMN tb_advisor_tool_call.run_id      IS '도구를 부른 run';
+COMMENT ON COLUMN tb_advisor_tool_call.variant     IS '판단 변형 (AdviceVariant, 현재 LLM_TOOLS)';
+COMMENT ON COLUMN tb_advisor_tool_call.seq         IS '같은 run·변형 안의 호출 순번 (1부터)';
+COMMENT ON COLUMN tb_advisor_tool_call.tool_name   IS '도구 이름 (advisor.shadow.tools.names: marketStats | corporateEvents | investOpinions | loanTransactions)';
+COMMENT ON COLUMN tb_advisor_tool_call.args_json   IS '모델이 보낸 도구 인자 원문';
+COMMENT ON COLUMN tb_advisor_tool_call.result_json IS '도구가 모델에 돌려준 응답 전문. 실패하면 NULL 이고 사유는 error_code';
+COMMENT ON COLUMN tb_advisor_tool_call.error_code  IS '실패 코드 (호출 한도·마감 초과·KIS 오류 등). 성공이면 NULL';
+COMMENT ON COLUMN tb_advisor_tool_call.latency_ms  IS '도구 실행 소요 (ms)';
+COMMENT ON COLUMN tb_advisor_tool_call.created_at  IS '생성일시';
+
+CREATE INDEX IF NOT EXISTS idx_advisor_tool_call_created ON tb_advisor_tool_call (created_at);
+
+-- =============================================
 -- 마이그레이션 (advice-v2, 2026-09-13). 신규 설치는 위 CREATE 본문에 이미 포함돼 있고, 기존 설치는 아래가 컬럼을 보탠다. 재실행 안전.
 -- CREATE TABLE IF NOT EXISTS 는 있는 테이블에 컬럼을 넣지 않으므로 본문과 이 블록을 함께 고친다. varchar 확대는 메타데이터 변경이라 재작성 없음.
 -- =============================================
@@ -2528,6 +2564,10 @@ ALTER TABLE tb_advisor_signal_ic_daily DROP CONSTRAINT IF EXISTS pk_advisor_sign
 ALTER TABLE tb_advisor_signal_ic_daily ADD CONSTRAINT pk_advisor_signal_ic_daily PRIMARY KEY (signal_code, trade_date, horizon_days);
 -- M6 합성 국면·정책 표(regime-policy-v1, 2026-09-25): 판단 헤더 맨 뒤에 국면 스냅샷. 기존 DB 는 db/migrate/20260925_03_advisor_regime_policy.sql 이 주석까지 갱신한다
 ALTER TABLE tb_advisor_advice ADD COLUMN IF NOT EXISTS regime_json JSONB DEFAULT NULL;
+-- 판단 품질 개선(2026-12-21): 채점 동일가중 벤치마크 병기. 기존 DB 는 db/migrate/20261221_01_candidate_score_eq_bench.sql 이 주석까지 갱신한다.
+-- 도구 호출 기록 tb_advisor_tool_call 은 위 CREATE TABLE IF NOT EXISTS 가 새로 만든다(주석·변형 설명은 db/migrate/20261221_02_advisor_tool_call.sql)
+ALTER TABLE tb_advisor_candidate_score ADD COLUMN IF NOT EXISTS bench_eq_ret  DOUBLE PRECISION DEFAULT NULL;
+ALTER TABLE tb_advisor_candidate_score ADD COLUMN IF NOT EXISTS excess_eq_ret DOUBLE PRECISION DEFAULT NULL;
 
 -- <<< END db/advisor-schema.sql
 

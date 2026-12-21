@@ -185,7 +185,8 @@ class MarketJudgeClientTest {
   @DisplayName("공급자 구현 패키지(client.openai·client.claude)에 의존하지 않는다 — 중립 계약(client.llm)만 본다")
   void 공급자구현_비의존() {
     ArchRuleDefinition.noClasses().should().dependOnClassesThat().resideInAnyPackage("..advisor.client.openai..", "..advisor.client.claude..")
-        .check(new ClassFileImporter().importClasses(MarketJudgeClient.class, MarketJudgeClient.CallResult.class, MarketJudgeClient.JudgeResult.class));
+        .check(new ClassFileImporter().importClasses(MarketJudgeClient.class, MarketJudgeClient.CallResult.class, MarketJudgeClient.JudgeResult.class,
+            MarketJudgeClient.ToolsResult.class, MarketJudgeClient.ToolRounds.class));
   }
 
   @Test
@@ -236,5 +237,104 @@ class MarketJudgeClientTest {
 
   private static PromptPayload payload() {
     return new PromptPayload("{}", List.of(), List.of(), 0, false, 1);
+  }
+
+  /** 도구 루프 테스트용 도구 — ToolContext 의 값을 함께 기록한다 */
+  static class EchoTools {
+
+    final List<String> calls = new java.util.ArrayList<>();
+
+    @org.springframework.ai.tool.annotation.Tool(name = "marketStats", description = "시장 통계")
+    public java.util.Map<String, Object> marketStats(@org.springframework.ai.tool.annotation.ToolParam(description = "종목") List<String> tickers,
+        org.springframework.ai.chat.model.ToolContext context) {
+      calls.add(tickers + "/" + context.getContext().get("k"));
+      return java.util.Map.of("items", List.of(java.util.Map.of("ticker", tickers.getFirst(), "shortSaleRatioPct", 8.2)));
+    }
+  }
+
+  static final String VETO_SCHEMA = ToolVetoSchemaFactory.schemaJson(List.of("005930"), List.of("marketStats"));
+  static final String VETO_JSON = "{\"summary\":\"공매도 급증 1종목 제외\",\"vetoes\":[{\"ticker\":\"005930\",\"reason\":\"공매도 비중 8.2%로 급증\","
+      + "\"evidence\":[\"marketStats\"]}]}";
+  static final String FUNCTION_CALL = """
+      {"id":"resp_t1","status":"completed","model":"judge-2026",
+       "output":[
+         {"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"enc-1","status":"completed"},
+         {"type":"function_call","id":"fc_1","call_id":"call_1","name":"marketStats","arguments":"{\\"tickers\\":[\\"005930\\"]}","status":"completed"}],
+       "usage":{"input_tokens":100,"output_tokens":30,"total_tokens":130,
+                "input_tokens_details":{"cached_tokens":8},"output_tokens_details":{"reasoning_tokens":20}}}
+      """;
+
+  private static List<org.springframework.ai.tool.ToolCallback> tools(EchoTools tools) {
+    return List.of(org.springframework.ai.support.ToolCallbacks.from(tools));
+  }
+
+  @Test
+  @DisplayName("callWithTools: 도구 + strict 스키마를 함께 보내고, 중간 라운드(function_call)는 파싱하지 않고 도구를 실행한 뒤 최종 JSON 만 파싱한다. 사용량·추론 토큰은 라운드 누적")
+  void 도구호출_두라운드() {
+    when(http.create(any())).thenReturn(AdvisorJson.read(FUNCTION_CALL, ResponsesResponse.class)).thenReturn(completed(VETO_JSON));
+    EchoTools echo = new EchoTools();
+
+    MarketJudgeClient.ToolsResult<kr.hvy.blog.modules.advisor.client.llm.ToolVetoResponse> result = client.callWithTools("SYSTEM", "{\"asOf\":\"x\"}",
+        VETO_SCHEMA, kr.hvy.blog.modules.advisor.client.llm.ToolVetoResponse.class, tools(echo), java.util.Map.of("k", "v"),
+        java.time.Instant.now().plusSeconds(60));
+
+    assertThat(echo.calls).containsExactly("[005930]/v");
+    assertThat(result.rounds()).isEqualTo(2);
+    assertThat(result.toolCalls()).isEqualTo(1);
+    MarketJudgeClient.CallResult<kr.hvy.blog.modules.advisor.client.llm.ToolVetoResponse> call = result.result();
+    assertThat(call.value().vetoes()).hasSize(1);
+    assertThat(call.value().vetoes().getFirst().evidence()).containsExactly("marketStats");
+    assertThat(call.rawText()).isEqualTo(VETO_JSON);
+    assertThat(call.usage().getPromptTokens()).as("라운드 합산 100 + 6000").isEqualTo(6100);
+    assertThat(call.usage().getCompletionTokens()).isEqualTo(1930);
+    assertThat(call.reasoningTokens()).as("OpenAI 누적(20 + 300) — 다중 라운드면 Spring AI 합산이 native 를 버리므로 라운드 어드바이저가 모은다").isEqualTo(320);
+    assertThat(call.cachedTokens()).as("표준 슬롯 합산 8 + 100").isEqualTo(108);
+    assertThat(call.options()).containsEntry("tools", List.of("marketStats")).containsEntry("toolRounds", 2).containsEntry("toolCalls", 1)
+        .containsEntry("schemaName", "ToolVetoResponse").containsEntry("provider", "OPENAI");
+
+    ArgumentCaptor<ResponsesRequest> captor = ArgumentCaptor.forClass(ResponsesRequest.class);
+    verify(http, org.mockito.Mockito.times(2)).create(captor.capture());
+    for (ResponsesRequest request : captor.getAllValues()) {
+      assertThat(request.tools()).as("라운드마다 도구").hasSize(1);
+      assertThat(request.text().format().name()).as("…와 스키마가 함께 실린다").isEqualTo("ToolVetoResponse");
+      assertThat(request.text().format().strict()).isTrue();
+      assertThat(request.model()).isEqualTo("assist-model");
+    }
+  }
+
+  @Test
+  @DisplayName("callWithTools 마감: 마감 뒤 시작하는 라운드는 1번만 — 그 라운드가 또 도구를 부르면 다음 라운드를 시작하지 않고 예외")
+  void 도구호출_마감() {
+    when(http.create(any())).thenReturn(AdvisorJson.read(FUNCTION_CALL, ResponsesResponse.class));
+    EchoTools echo = new EchoTools();
+
+    assertThatThrownBy(() -> client.callWithTools("S", "{}", VETO_SCHEMA, kr.hvy.blog.modules.advisor.client.llm.ToolVetoResponse.class, tools(echo),
+        java.util.Map.of("k", "v"), java.time.Instant.now().minusSeconds(1)))
+        .isInstanceOf(IllegalStateException.class).hasMessageContaining("마감");
+    verify(http, org.mockito.Mockito.times(1)).create(any());
+  }
+
+  @Test
+  @DisplayName("callWithTools 추론 토큰: Claude 라운드는 라운드 값이라 더하고, OpenAI 라운드는 턴 누적이라 마지막 값을 쓴다")
+  void 도구호출_추론토큰_공급자별() {
+    MarketJudgeClient.ToolRounds rounds = new MarketJudgeClient.ToolRounds(null);
+    org.springframework.ai.chat.client.advisor.api.CallAdvisorChain chain = org.mockito.Mockito.mock(
+        org.springframework.ai.chat.client.advisor.api.CallAdvisorChain.class);
+    when(chain.nextCall(any())).thenReturn(round(LlmProvider.CLAUDE, 40), round(LlmProvider.CLAUDE, 60), round(LlmProvider.OPENAI, 30),
+        round(LlmProvider.OPENAI, 75));
+
+    for (int i = 0; i < 4; i++) {
+      rounds.adviseCall(null, chain);
+    }
+
+    assertThat(rounds.rounds()).isEqualTo(4);
+    assertThat(rounds.reasoningTokens()).as("Claude 40+60 + OpenAI 누적 75").isEqualTo(175);
+  }
+
+  private static org.springframework.ai.chat.client.ChatClientResponse round(LlmProvider provider, int reasoning) {
+    ChatResponseMetadata metadata = ChatResponseMetadata.builder().usage(new DefaultUsage(1, 1, 2, new LlmTokenUsage(reasoning, 0)))
+        .keyValue(LlmResponses.PROVIDER_METADATA_KEY, provider.name()).build();
+    ChatResponse response = new ChatResponse(List.of(new Generation(new AssistantMessage("x"))), metadata);
+    return org.springframework.ai.chat.client.ChatClientResponse.builder().chatResponse(response).build();
   }
 }

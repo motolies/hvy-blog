@@ -355,6 +355,11 @@ advisor:
     multiplier-max: 2.0
     backfill-from: "2020-01-01"   # IC 사전 추정 시작일 (유니버스 뷰가 현재 마스터 기준이라 생존편향 — 부호·순위만 신뢰)
     incremental-max-days: 45      # 증분(ADVISE·WEEKLY_REVIEW)이 감당할 최대 공백(캘린더일). 초과분은 경고만 남기고 IC_BACKFILL?baseDate= 로 채운다
+    max-multiplier-step: 0.25     # 주간 WEEKLY 갱신에서 시그널 배수가 직전 활성 세트 대비 한 번에 움직일 수 있는 최대 폭(0 = 비활성). BACKFILL 은 미적용. 0.25 는 미검증 초기값
+  # 판단 게이트(2026-12-21). 지금은 기록만 — 근거 비율은 run 메타·guard_json.evidence·Slack 에 남고 픽은 바꾸지 않는다.
+  # 키를 두지 않으면 evidence-min = null(기록만). 값을 넣어도 현재는 강제하지 않는다(측정 누적 뒤 별도 판단)
+  # gate:
+  #   evidence-min: 0.30
   lesson:
     active-limit: 8
     min-picks: 300                # 실적 블록·보정 표·교훈 게이트(누적 픽 수)
@@ -366,6 +371,13 @@ advisor:
     quant-top-n: 7                # 정량 top-N 섀도(LLM 없음)
     nomem-weeks: 8                # 메모리 활성 후 메모리 없는 LLM 호출 병행 기간
     nonews-weeks: 8               # 뉴스가 실린 첫 판단부터 뉴스 없는 LLM 호출(LLM_NONEWS) 병행 기간 — 뉴스 가치 = LIVE − NONEWS
+    tools:                        # 도구를 쓰는 LLM 섀도(LLM_TOOLS, 2026-12-21). LIVE 발행 뒤 격리 단계, 기준일이 오늘(KST)인 DAILY 만. 후보 중 "뺄 종목"만 판단
+      enabled: ${ADVISOR_SHADOW_TOOLS_ENABLED:false}
+      max-calls: 12               # 판단 1회의 도구 호출 총 상한
+      max-calls-per-tool: 6       # 도구 1종의 호출 상한
+      deadline-seconds: 240       # 소프트 마감(초)
+      # names 에서 빼면 그 도구는 LLM 에 주지 않는다 — KIS 신규 API 실측 전에는 investOpinions·loanTransactions 를 빼고 DB 도구 2개만으로 켤 수 있다
+      names: [marketStats, corporateEvents, investOpinions, loanTransactions]
   model:
     judge: ${ADVISOR_JUDGE_MODEL:gpt-5.6-sol}            # 판단용 상위 모델 ID (배포 시 OpenAI 모델 목록에서 확정)
     judge-max-completion-tokens: ${ADVISOR_JUDGE_MAX_TOKEN:30000}   # Responses max_output_tokens(추론 토큰 포함). 잘리면 잡 FAILED("출력 토큰 상한에서 잘렸습니다")
@@ -463,7 +475,7 @@ advisor:
       "9": 산업재
       "A": 헬스케어
       "B": 커뮤니케이션서비스
-  retention-days: 180             # 프롬프트 입력 스냅샷 보존
+  retention-days: 180             # 프롬프트 입력 스냅샷·도구 호출 기록(tb_advisor_tool_call) 보존
   # Slack #hvy-advisor 채팅 봇 (chat-v1, 2026-09-13). Socket Mode 수신 — 공개 URL·서명 검증 없음, app-level 토큰 1개.
   # 토큰·채널·허용 사용자 중 하나라도 비면 WARN 만 남기고 연결하지 않는다(기동은 됨). bot 토큰은 slack.token(SLACK_BOT_TOKEN) 재사용
   # LLM 호출은 judge/assist 와 같은 OpenAI Responses API(/v1/responses) 모델을 openAiRestClient 로 부르며(2026-09-19 — GPT-5.4+ 는 Chat Completions 에서

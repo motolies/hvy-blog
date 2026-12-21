@@ -547,6 +547,75 @@ class ClaudeMessagesChatModelTest {
       assertThat(usage.getCompletionTokens()).isEqualTo(60);
       assertThat(usage.getCacheReadInputTokens()).as("Spring AI 가 합산해 주는 캐시 토큰").isEqualTo(50L);
     }
+
+    /**
+     * 도구 + 구조화 출력 결합(2026-12-21, LLM_TOOLS 섀도) — 운영 도구 판단 조립(AdvisorAiConfig.judgeToolsChatClient: 자동 캐싱·강제 마무리 = 최대 호출 수)에서
+     * MarketJudgeClient.callWithTools 가 tools 와 output_config.format 을 같은 요청에 싣는지, tool_use 라운드(스키마 JSON 이 아닌 응답)를 파싱하려다
+     * 실패하지 않고 도구를 실행한 뒤 최종 JSON 만 파싱하는지 고정한다. 실제 API 의 결합 허용은 공식 문서 근거이고 여기서는 요청 모양만 본다.
+     */
+    @Test
+    @DisplayName("도구 + 스키마 동시 요청 → tool_use 라운드 → 최종 JSON: 두 라운드 모두 tools·output_config.format 을 싣고, 중간 라운드는 파싱하지 않으며 thinking 토큰은 라운드 합산")
+    void 도구와_구조화출력_결합() {
+      String toolUse = """
+          {"id":"msg_t1","type":"message","role":"assistant","model":"claude-test-2026",
+           "content":[
+             {"type":"thinking","thinking":"","signature":"sig-t1"},
+             {"type":"text","text":"공매도 통계를 먼저 보겠습니다."},
+             {"type":"tool_use","id":"toolu_09","name":"echo","input":{"value":"005930"}}],
+           "stop_reason":"tool_use","stop_sequence":null,
+           "usage":{"input_tokens":900,"output_tokens":40,"cache_creation_input_tokens":800,"output_tokens_details":{"thinking_tokens":7}}}
+          """;
+      String finalJson = "{\"summary\":\"공매도 급증 1종목 제외\",\"vetoes\":[{\"ticker\":\"005930\",\"reason\":\"공매도 비중 8.2%\",\"evidence\":[\"echo\"]}]}";
+      String finalBody = """
+          {"id":"msg_t2","type":"message","role":"assistant","model":"claude-test-2026",
+           "content":[{"type":"thinking","thinking":"","signature":"sig-t2"},{"type":"text","text":%s}],
+           "stop_reason":"end_turn","stop_sequence":null,
+           "usage":{"input_tokens":60,"output_tokens":80,"cache_read_input_tokens":800,"output_tokens_details":{"thinking_tokens":12}}}
+          """.formatted(AdvisorJson.MAPPER.writeValueAsString(finalJson));
+      when(client.create(any())).thenReturn(message(toolUse)).thenReturn(message(finalBody));
+      ToolCallingManager manager = ToolCallingManager.builder()
+          .maxCallsPerTool(12)
+          .maxTotalToolCalls(24)
+          .onLimitExceeded(ToolCallLimitBehavior.RETURN_ERROR_RESPONSE)
+          .build();
+      ChatClient chatClient = ChatClient.builder(model("high", true, 12), ObservationRegistry.NOOP, null, null,
+              ToolCallingAdvisor.builder().toolCallingManager(manager).conversationHistoryEnabled(true))
+          .build();
+      FakeTools toolkit = new FakeTools();
+      String schemaJson = kr.hvy.blog.modules.advisor.application.service.ToolVetoSchemaFactory.schemaJson(List.of("005930"), List.of("echo"));
+
+      kr.hvy.blog.modules.advisor.application.service.MarketJudgeClient.ToolsResult<kr.hvy.blog.modules.advisor.client.llm.ToolVetoResponse> result =
+          new kr.hvy.blog.modules.advisor.application.service.MarketJudgeClient(chatClient, "hint").callWithTools("도구 판단 시스템", "{\"asOf\":\"x\"}",
+              schemaJson, kr.hvy.blog.modules.advisor.client.llm.ToolVetoResponse.class, List.of(ToolCallbacks.from(toolkit)), Map.of("k", "v"),
+              java.time.Instant.now().plusSeconds(60));
+
+      assertThat(toolkit.invocations).containsExactly("005930/null/v");
+      assertThat(result.rounds()).isEqualTo(2);
+      assertThat(result.toolCalls()).isEqualTo(1);
+      assertThat(result.result().value().vetoes()).hasSize(1);
+      assertThat(result.result().rawText()).isEqualTo(finalJson);
+      assertThat(result.result().provider()).isEqualTo(LlmProvider.CLAUDE);
+      assertThat(result.result().reasoningTokens()).as("Claude thinking 은 라운드 값이라 7 + 12").isEqualTo(19);
+      assertThat(result.result().cachedTokens()).as("캐시 읽기 표준 슬롯 합산").isEqualTo(800);
+      assertThat(result.result().usage().getPromptTokens()).as("(900+800) + (60+800)").isEqualTo(2560);
+
+      ArgumentCaptor<MessageCreateParams> captor = ArgumentCaptor.forClass(MessageCreateParams.class);
+      verify(client, times(2)).create(captor.capture());
+      JsonNode schema = AdvisorJson.MAPPER.readTree(schemaJson);
+      for (MessageCreateParams params : captor.getAllValues()) {
+        JsonNode body = body(params);
+        assertThat(body.path("tools").size()).as("도구 3종(이름순)").isEqualTo(3);
+        assertThat(body.path("output_config").path("format").path("type").asString()).as("…와 구조화 출력이 같은 요청에").isEqualTo("json_schema");
+        assertThat(body.path("output_config").path("format").path("schema")).isEqualTo(schema);
+        assertThat(body.path("output_config").path("effort").asString()).isEqualTo("high");
+        assertThat(body.path("cache_control").path("type").asString()).as("도구 루프는 자동 캐싱").isEqualTo("ephemeral");
+        assertThat(body.has("tool_choice")).as("상한 전에는 강제 마무리 없음").isFalse();
+      }
+      JsonNode round2 = body(captor.getAllValues().get(1));
+      assertThat(round2.path("messages").path(1).path("content")).as("tool_use 라운드 원본(thinking·텍스트·tool_use)을 그대로 되돌려 보낸다")
+          .isEqualTo(AdvisorJson.MAPPER.readTree(toolUse).path("content"));
+      assertThat(round2.path("messages").path(2).path("content").path(0).path("type").asString()).isEqualTo("tool_result");
+    }
   }
 
   @Nested

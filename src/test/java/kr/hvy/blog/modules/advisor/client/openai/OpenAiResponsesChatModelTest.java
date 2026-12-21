@@ -333,6 +333,51 @@ class OpenAiResponsesChatModelTest {
       assertThat(request.toolChoice()).isEqualTo("none");
       assertThat(request.tools()).as("도구 목록은 유지(재전송 항목의 참조 무결성)").hasSize(1);
     }
+
+    /**
+     * 도구 + 구조화 출력 결합(2026-12-21, LLM_TOOLS 섀도) — 폴백(OpenAI)이 도구 판단을 이어받아도 같은 계약이어야 한다. MarketJudgeClient.callWithTools 가
+     * 중립 옵션(jsonSchema)을 넘기면 두 라운드 모두 tools 와 text.format 이 함께 실리고, function_call 라운드는 파싱하지 않고 도구를 실행한 뒤 최종 JSON 만 파싱한다.
+     */
+    @Test
+    @DisplayName("도구 + 스키마 동시 요청 → function_call 라운드 → 최종 JSON: 두 라운드 모두 tools·text.format(strict)·include 를 싣고 2라운드는 1라운드 원문을 되돌려 보낸다")
+    void 도구와_구조화출력_결합() {
+      String finalJson = "{\"summary\":\"제외 없음\",\"vetoes\":[]}";
+      String finalBody = """
+          {"id":"resp_f","status":"completed","model":"gpt-test-2026",
+           "output":[{"type":"message","id":"msg_f","role":"assistant","status":"completed",
+                      "content":[{"type":"output_text","text":%s,"annotations":[]}]}],
+           "usage":{"input_tokens":150,"output_tokens":10,"total_tokens":160,
+                    "input_tokens_details":{"cached_tokens":50},"output_tokens_details":{"reasoning_tokens":5}}}
+          """.formatted(AdvisorJson.MAPPER.writeValueAsString(finalJson));
+      when(client.create(any())).thenReturn(body(FUNCTION_CALL_BODY)).thenReturn(body(finalBody));
+      OpenAiResponsesChatModel toolsModel = new OpenAiResponsesChatModel(client, defaults, 12);
+      String schemaJson = kr.hvy.blog.modules.advisor.application.service.ToolVetoSchemaFactory.schemaJson(List.of("005930"), List.of("echo"));
+
+      kr.hvy.blog.modules.advisor.application.service.MarketJudgeClient.ToolsResult<kr.hvy.blog.modules.advisor.client.llm.ToolVetoResponse> result =
+          new kr.hvy.blog.modules.advisor.application.service.MarketJudgeClient(org.springframework.ai.chat.client.ChatClient.builder(toolsModel).build(), "hint")
+              .callWithTools("도구 판단 시스템", "{\"asOf\":\"x\"}", schemaJson, kr.hvy.blog.modules.advisor.client.llm.ToolVetoResponse.class,
+                  List.of(ToolCallbacks.from(new FakeTools())), Map.of("k", "v"), java.time.Instant.now().plusSeconds(60));
+
+      assertThat(result.rounds()).isEqualTo(2);
+      assertThat(result.toolCalls()).isEqualTo(1);
+      assertThat(result.result().value().vetoes()).isEmpty();
+      assertThat(result.result().rawText()).isEqualTo(finalJson);
+      assertThat(result.result().reasoningTokens()).as("OpenAI 턴 누적 20 + 5").isEqualTo(25);
+      assertThat(result.result().provider()).isEqualTo(LlmProvider.OPENAI);
+
+      ArgumentCaptor<ResponsesRequest> captor = ArgumentCaptor.forClass(ResponsesRequest.class);
+      verify(client, org.mockito.Mockito.times(2)).create(captor.capture());
+      for (ResponsesRequest request : captor.getAllValues()) {
+        assertThat(request.tools()).as("도구").hasSize(1);
+        assertThat(request.text().format().name()).as("…와 스키마가 같은 요청에").isEqualTo("ToolVetoResponse");
+        assertThat(request.text().format().strict()).isTrue();
+        assertThat(request.text().format().schema()).isEqualTo(AdvisorJson.MAPPER.readTree(schemaJson));
+        assertThat(request.include()).containsExactly("reasoning.encrypted_content");
+        assertThat(request.toolChoice()).as("상한(12) 전에는 강제 마무리 없음").isNull();
+      }
+      String round2 = AdvisorJson.MAPPER.writeValueAsString(captor.getAllValues().get(1));
+      assertThat(round2).contains("\"encrypted_content\":\"enc-1\"").contains("\"type\":\"function_call_output\"").contains("\"call_id\":\"call_1\"");
+    }
   }
 
   @Nested

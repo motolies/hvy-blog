@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
+import kr.hvy.blog.modules.advisor.application.service.EvidenceRatio;
 import kr.hvy.blog.modules.advisor.domain.code.AdviceKind;
 import kr.hvy.blog.modules.advisor.domain.code.DirectionCall;
 import kr.hvy.blog.modules.advisor.domain.code.InvalidationType;
@@ -39,7 +40,7 @@ import org.apache.commons.lang3.StringUtils;
 /**
  * 일일 판단 Block Kit 메시지 (#hvy-advisor, 멘션 없음).
  * <pre>
- * 헤더 → 추세(규칙) → 합성 국면·정책(M6) → 테마 강약(M6) → 국면(5일) → 추세 전망(LLM) → 데이터 기준·적용 구간 → 주도 섹터 → 종목 헤딩 + 종목 표(table 블록:
+ * 헤더 → 추세(규칙) → 합성 국면·정책(M6) → 테마 강약(M6) → 국면(5일) → 추세 전망(LLM) → 데이터 기준·적용 구간·근거 비율 → 주도 섹터 → 종목 헤딩 + 종목 표(table 블록:
  * 순위 종목명 코드 테마 확신 점수) → 픽마다 근거·리스크 인용 블록(전문) → 최근 채점 → 총평 → run 메타 → 면책
  * </pre>
  * 종목 표는 Block Kit table 블록({@link SlackTableBlock}, 2026-09-27)이다 — 고정폭 코드 블록은 모바일에서 40칸 남짓에 접혀 열이 깨졌다. 매수 전용(advice-v9)이라
@@ -72,6 +73,8 @@ public class DailyAdviceMessage implements SlackMessage {
   private final int completionTokens;
   private final String costText;
   private final boolean degraded;
+  /** 근거 비율(2026-12-21, 기록 전용). null 이거나 ratio 가 null 이면 줄을 생략한다 */
+  private final EvidenceRatio evidence;
 
   @Override
   public String getChannel() {
@@ -320,7 +323,22 @@ public class DailyAdviceMessage implements SlackMessage {
       sb.append(String.format("%n*적용 구간*  %s 시가 진입 → %s 종가 청산 · %d거래일 (예정)", dateWithDow(header.entryDate()), dateWithDow(header.exitDate()),
           header.horizonDays()));
     }
+    String evidenceLine = evidenceText();
+    if (evidenceLine != null) {
+      sb.append(System.lineSeparator()).append(evidenceLine);
+    }
     return sb.toString();
+  }
+
+  /**
+   * 근거 비율 한 줄(2026-12-21, 기록 전용): "*근거 비율*  0.20 · 검증 시그널 11개 중 5개 배수 0". 정량 점수 중 IC 로 검증된 근거가 얼마나 남았는지 보이며
+   * 픽은 바꾸지 않는다. 값이 없으면(검증 시그널 0·미전달) null — 블록을 늘리지 않게 데이터 기준 section 에 붙는다.
+   */
+  String evidenceText() {
+    if (evidence == null || evidence.ratio() == null) {
+      return null;
+    }
+    return String.format("*근거 비율*  %.2f · 검증 시그널 %d개 중 %d개 배수 0", evidence.ratio(), evidence.validated(), evidence.zeroed());
   }
 
   String sectorText() {

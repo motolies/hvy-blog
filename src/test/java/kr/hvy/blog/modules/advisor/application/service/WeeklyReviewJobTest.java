@@ -31,6 +31,7 @@ import kr.hvy.blog.modules.advisor.domain.model.SignalWeightRow;
 import kr.hvy.blog.modules.advisor.domain.model.WeightSet;
 import kr.hvy.blog.modules.advisor.repository.jdbc.AdviceWriter;
 import kr.hvy.blog.modules.advisor.repository.jdbc.PromptInputWriter;
+import kr.hvy.blog.modules.advisor.repository.jdbc.ToolCallWriter;
 import kr.hvy.blog.modules.advisor.repository.jdbc.WeightSetRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -58,6 +59,7 @@ class WeeklyReviewJobTest {
   private final AdvisorKpiService kpi = mock(AdvisorKpiService.class);
   private final AdviceWriter adviceWriter = mock(AdviceWriter.class);
   private final PromptInputWriter promptInputs = mock(PromptInputWriter.class);
+  private final ToolCallWriter toolCalls = mock(ToolCallWriter.class);
   private final AdvisorNotifier notifier = mock(AdvisorNotifier.class);
   private final JdbcTemplate jdbc = mock(JdbcTemplate.class);
   private final kr.hvy.blog.modules.advisor.repository.jdbc.PickNoteRepository notes = mock(kr.hvy.blog.modules.advisor.repository.jdbc.PickNoteRepository.class);
@@ -88,7 +90,7 @@ class WeeklyReviewJobTest {
       return new ChatResponse(List.of(new Generation(new AssistantMessage(reply))), metadata.build());
     };
     ChatModel assistStub = prompt -> new ChatResponse(List.of(new Generation(new AssistantMessage(assistReply))));
-    job = new WeeklyReviewJob(properties, scoreJob, icService, weightSets, lessonService, kpi, adviceWriter, promptInputs, new PromptResources(),
+    job = new WeeklyReviewJob(properties, scoreJob, icService, weightSets, lessonService, kpi, adviceWriter, promptInputs, toolCalls, new PromptResources(),
         new MarketJudgeClient(ChatClient.create(judgeStub), "judge"), new MarketJudgeClient(ChatClient.create(assistStub), "assist"), notifier, jdbc,
         notes, calendar);
     when(scoreJob.scoreDue(any())).thenReturn(AdviseJob.Scoreboard.empty());
@@ -113,6 +115,7 @@ class WeeklyReviewJobTest {
     when(promptInputs.find(77L, AdviceVariant.LIVE)).thenReturn(Optional.of(new PromptInputRow(77L, AdviceVariant.LIVE, "advice-v1", "sha",
         frozenPayload(), "{}", null)));
     when(promptInputs.deleteOlderThan(anyInt())).thenReturn(3);
+    when(toolCalls.deleteOlderThan(anyInt())).thenReturn(2);
     when(notifier.publish(any())).thenReturn(true);
     when(jdbc.queryForObject(anyString(), org.mockito.ArgumentMatchers.eq(Double.class), any(), any())).thenReturn(0.1);
     when(jdbc.queryForList(anyString(), any(Class.class))).thenReturn(List.of("G2510"));
@@ -142,6 +145,10 @@ class WeeklyReviewJobTest {
     assertThat(execution.metadata("reproComparable")).as("판단 주체가 하나고 원 판단 모델을 모르면 기존대로 판정한다").isNull();
     verify(notifier).publish(any());
     assertThat(execution.metadata("promptInputsDeleted")).isEqualTo(3);
+    // 도구 호출 기록(LLM_TOOLS 섀도)도 같은 보존 일수로 정리한다 — 설정 키를 따로 두지 않는다
+    assertThat(execution.metadata("toolCallsDeleted")).isEqualTo(2);
+    verify(promptInputs).deleteOlderThan(properties.getRetentionDays());
+    verify(toolCalls).deleteOlderThan(properties.getRetentionDays());
     assertThat(execution.steps()).extracting(AdvisorExecution.StepResult::name)
         .containsExactly("SCORE", "IC", "WEIGHTS", "WEIGHTS@20", "LESSONS", "REPRO", "KPI", "MEMORY", "CALIBRATION", "REPORT", "CLEANUP");
     assertThat(execution.steps().get(4).status()).isEqualTo("SKIPPED");

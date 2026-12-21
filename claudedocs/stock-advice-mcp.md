@@ -124,6 +124,12 @@ tool_timeout_sec = 15
     "horizon": 20
   }
 }
+{
+  "name": "signalIc",
+  "arguments": {
+    "groupBy": "regime"
+  }
+}
 ```
 
 `advicePerformance` 기본값은 최근 90일·DAILY·그 종류의 설정 호라이즌이다. `activeAdviceWeights`는 날짜 제한 없이 현재 활성 세트를 반환한다. 활성 세트가 없으면 `active=null`이다.
@@ -144,6 +150,14 @@ MCP 도구 결과는 JSON `structuredContent`와 동일한 JSON 텍스트를 제
 - 수정계수는 현재 뷰 기준이며 과거 당시의 계수 버전을 보장하지 않는다. 섹터·시장 폭은 현재 구성에 따른 재현 한계가 있다.
 - DAILY·MORNING·H20·H60·H180을 서로 대체하지 않는다. 0픽은 관망, 채점 없음은 미채점이다. H60/H180의 판정 제한과 표본 수를 함께 읽는다.
 
+2026-12-21 판단 품질 개선으로 늘어난 필드·옵션이다(운영 문서 `stock-advisor.md` §15). 도구 설명과 `dataGuide(topic="advice")`·`advice://guide` 에도 같은 내용이 있다.
+
+- **변형 `LLM_TOOLS`**: 도구를 쓰는 LLM 의 제외 판단 섀도다. 픽 = 남긴 후보 전부(LONG·확신 0.55), 뺀 후보는 `diff_json.drop[{ticker, reason, evidence}]`, 국면 방향 콜·근거·섹터는 null 이다. `performanceSummary`·`advicePerformance` 의 `valueAdd`(픽 − 후보군)가 곧 "제외 효과" 다. 같은 날 후보끼리는 독립이 아니므로 픽 수가 아니라 판단 일수(`advices`)를 표본으로 읽는다. `listAdvices(variant="LLM_TOOLS")` 로 조회한다.
+- **동일가중 벤치**: `performanceSummary`·`advicePerformance` 의 `meanExcessEq`·`hitRateEq`·`eqPicks`, `adviceScores`·`adviceDetail` 후보 채점의 `benchEqRet`·`excessEqRet` 는 KOSPI200 구성 종목 중앙값 대비다. 2026-12-21~ 채점분만 있고 그 전은 null 이다(`eqPicks` 가 `picks` 보다 작으면 일부 픽만의 값). 학습·IC 는 기존 지수 대비 `excessRet` 그대로다.
+- **`signalIc(groupBy="regime")`**: 국면(KOSPI 규칙 추세 × 변동성)별 IC 평균·se·t·일수(`regimeIc.byRegime`·`byTrend`·`overall`, 칸별 `regimeDays`·`trendDays` 의 기준일 수·에피소드 수, `minNEff`). 측정 전용이라 점수에 반영하지 않는다. 기간은 IC 이력 전체(`window` 를 주면 최근 window 개, 최대 2500). 칸의 nEff·에피소드 수가 작으면 그 사실을 함께 말한다. `groupBy` 를 생략하면 기존 창 통계 그대로다.
+- **`guard_json`(LIVE, `listAdvices(summary=false)`·`adviceDetail`)**: `evidence {ratio, validated, zeroed, weightSetId}` 는 근거 비율(IC 로 검증된 활성 시그널의 Σ(base×multiplier)/Σbase) — 기록 전용이라 픽을 바꾸지 않는다. `incomplete {attempts, reasons}`·`abstain=true` 는 빈 판단(요약·근거·논거·리스크 누락)이 재요청 뒤에도 남아 관망으로 바꾼 날이고 `kospiDir`·`kosdaqDir` 가 null 이다. 재요청으로 회복한 날은 run 메타 `judgeRetry` 에만 남아 MCP 로는 보이지 않는다.
+- **가중치 `note`·`reason`(`adviceWeights`)**: 2026-12-21~ WEEKLY 세트에서 주간 배수 변동 상한(`advisor.ic.max-multiplier-step`, 기본 ±0.25)에 걸린 시그널은 행 note 끝에 `| 주간 변동 상한 ±0.25: 목표 m … → … (직전 …)` 가, 세트 reason 에 걸린 시그널 수·코드가 붙는다. BACKFILL 세트와 다른 호라이즌 세트에서 출발한 첫 학습은 상한이 없다.
+
 ## 구현과 검증
 
 ```mermaid
@@ -156,7 +170,7 @@ flowchart LR
     Existing --> DB
 ```
 
-`McpConfig`는 읽기 전용 트랜잭션에서 PostgreSQL `SET TRANSACTION READ ONLY`, SQL 5초 제한, 트랜잭션 10초 제한을 적용한다. 서버 요청 제한도 10초로 설정한다. `McpFields`의 명시적 투영 필드와 `McpAdviceHeader` DTO가 DB/도메인 변경에 따른 자동 공개를 막는다. 로그에는
+`McpConfig`는 읽기 전용 트랜잭션에서 PostgreSQL `SET TRANSACTION READ ONLY`, SQL 5초 제한, 트랜잭션 10초 제한을 적용한다. 예외로 `screeningTop`(실시간 스크리닝 경로)과 `signalIc`(2026-12-21, `groupBy=regime` 의 IC 이력 전체 × 국면 라벨 계산)는 SQL 15초·트랜잭션 20초다(`McpConfig.STATEMENT_TIMEOUT_MS`·`TRANSACTION_TIMEOUT_S`, 운영 소요 미측정). 서버 요청 제한도 10초로 설정한다(`spring.ai.mcp.server.request-timeout`). 다만 STATELESS 서버(mcp-core 2.0.0)는 이 값을 받기만 하고 도구 처리 시간에 적용하지 않아, 실제 상한은 위 SQL·트랜잭션 제한이다. `McpFields`의 명시적 투영 필드와 `McpAdviceHeader` DTO가 DB/도메인 변경에 따른 자동 공개를 막는다. 로그에는
 도구명·처리시간·결과 상태·traceId만 남긴다.
 
 ```sh

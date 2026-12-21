@@ -21,13 +21,14 @@ import org.springframework.transaction.annotation.Transactional;
 @RequiredArgsConstructor
 public class ScoreWriter {
 
+  /** 동일가중 벤치 두 컬럼(2026-12-21)도 재채점 때 덮어쓴다 — 잠정 채점에서 NULL 이던 값이 확정 채점에서 채워질 수 있다 */
   private static final String CANDIDATE_UPSERT = "INSERT INTO tb_advisor_candidate_score (advice_id, ticker, horizon_days, stage, status, entry_date, "
-      + "entry_price, exit_date, exit_price, ret, dividend_ret, bench_ret, excess_ret, cost_adj_excess, scored_at) "
-      + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW()) "
+      + "entry_price, exit_date, exit_price, ret, dividend_ret, bench_ret, excess_ret, cost_adj_excess, bench_eq_ret, excess_eq_ret, scored_at) "
+      + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW()) "
       + "ON CONFLICT (advice_id, ticker, horizon_days) DO UPDATE SET stage = EXCLUDED.stage, status = EXCLUDED.status, "
       + "entry_date = EXCLUDED.entry_date, entry_price = EXCLUDED.entry_price, exit_date = EXCLUDED.exit_date, exit_price = EXCLUDED.exit_price, "
       + "ret = EXCLUDED.ret, dividend_ret = EXCLUDED.dividend_ret, bench_ret = EXCLUDED.bench_ret, excess_ret = EXCLUDED.excess_ret, "
-      + "cost_adj_excess = EXCLUDED.cost_adj_excess, scored_at = NOW()";
+      + "cost_adj_excess = EXCLUDED.cost_adj_excess, bench_eq_ret = EXCLUDED.bench_eq_ret, excess_eq_ret = EXCLUDED.excess_eq_ret, scored_at = NOW()";
 
   private static final String CALL_UPSERT = "INSERT INTO tb_advisor_call_score (advice_id, subject_type, subject_code, horizon_days, stage, status, "
       + "predicted, p_up, base_value, exit_value, actual_ret, bench_ret, band, actual_dir, hit, brier, event_date, scored_at) "
@@ -42,7 +43,7 @@ public class ScoreWriter {
 
   @Transactional
   public int upsertCandidateScores(List<CandidateScoreRow> rows) {
-    return upsert.batchUpsert(CANDIDATE_UPSERT, rows, 14, (ps, r) -> {
+    return upsert.batchUpsert(CANDIDATE_UPSERT, rows, 16, (ps, r) -> {
       ps.setLong(1, r.adviceId());
       ps.setString(2, r.ticker());
       ps.setInt(3, r.horizonDays());
@@ -57,6 +58,8 @@ public class ScoreWriter {
       ps.setObject(12, r.benchRet());
       ps.setObject(13, r.excessRet());
       ps.setObject(14, r.costAdjExcess());
+      ps.setObject(15, r.benchEqRet());
+      ps.setObject(16, r.excessEqRet());
     });
   }
 
@@ -96,7 +99,7 @@ public class ScoreWriter {
    */
   public List<CandidateScoreRow> candidateScores(long adviceId) {
     return jdbc.query("SELECT advice_id, ticker, horizon_days, stage, status, entry_date, entry_price, exit_date, exit_price, ret, dividend_ret, "
-            + "bench_ret, excess_ret, cost_adj_excess FROM tb_advisor_candidate_score WHERE advice_id = ? ORDER BY horizon_days, ticker",
+            + "bench_ret, excess_ret, cost_adj_excess, bench_eq_ret, excess_eq_ret FROM tb_advisor_candidate_score WHERE advice_id = ? ORDER BY horizon_days, ticker",
         CANDIDATE_SCORE_MAPPER, adviceId);
   }
 
@@ -122,6 +125,8 @@ public class ScoreWriter {
       .benchRet(AdvisorJdbc.nullableDouble(rs, "bench_ret"))
       .excessRet(AdvisorJdbc.nullableDouble(rs, "excess_ret"))
       .costAdjExcess(AdvisorJdbc.nullableDouble(rs, "cost_adj_excess"))
+      .benchEqRet(AdvisorJdbc.nullableDouble(rs, "bench_eq_ret"))
+      .excessEqRet(AdvisorJdbc.nullableDouble(rs, "excess_eq_ret"))
       .build();
 
   static final RowMapper<CallScoreRow> CALL_SCORE_MAPPER = (rs, i) -> CallScoreRow.builder()

@@ -37,10 +37,22 @@ public class AdvisorKpiService {
    * 관망 판단(LONG 픽 0개)은 abstainDays(채점된 관망 판단 수)와 abstainPoolMeanExcess(그날들의 후보군 평균)로 따로 본다 — 음수면 관망이 맞았다.
    * avoidMeanExcess·avoidPicks 는 v9 이전 AVOID 행용으로 남긴다. 컴포넌트는 맨 뒤에 추가했다.
    * byWeightSet(2026-10-16): 판단이 쓴 가중치 세트(weight_set_id)별 LONG 픽 KPI — 세트가 바뀐 기간의 합계가 서로 다른 점수 규칙을 섞기 때문이다.
+   * <p>
+   * 동일가중 벤치(2026-12-21): meanExcessEq·hitRateEq·eqPicks 는 같은 LONG 픽 집합(picks 와 같은 조건) 중 excess_eq_ret(KOSPI200 구성 종목 중앙값 대비 초과)이
+   * 있는 행만 센다 — 시총가중 지수 대비(meanExcess)와 나란히 읽어 대형주 쏠림 구간의 종목 선택 효과를 분리한다. 그 전 채점분·구성 이력 이전 기준일은 NULL 이라
+   * eqPicks &lt; picks 일 수 있다(같은 표본끼리 비교하려면 eqPicks 를 확인). 학습·IC·valueAdd 는 바꾸지 않는다. 컴포넌트는 맨 뒤에 추가했다.
    */
   public record VariantSummary(AdviceVariant variant, int advices, int picks, Double hitRate, Double meanExcess, Double seExcess, Double meanCostAdj,
                                Double poolMeanExcess, Double valueAdd, Double avoidMeanExcess, int avoidPicks, String verdictLabel, int abstainDays,
-                               Double abstainPoolMeanExcess, List<WeightSetSlice> byWeightSet) {
+                               Double abstainPoolMeanExcess, List<WeightSetSlice> byWeightSet, Double meanExcessEq, Double hitRateEq, int eqPicks) {
+
+    /** 동일가중 벤치 이전 모양 — 기존 호출·테스트 호환용 */
+    public VariantSummary(AdviceVariant variant, int advices, int picks, Double hitRate, Double meanExcess, Double seExcess, Double meanCostAdj,
+        Double poolMeanExcess, Double valueAdd, Double avoidMeanExcess, int avoidPicks, String verdictLabel, int abstainDays, Double abstainPoolMeanExcess,
+        List<WeightSetSlice> byWeightSet) {
+      this(variant, advices, picks, hitRate, meanExcess, seExcess, meanCostAdj, poolMeanExcess, valueAdd, avoidMeanExcess, avoidPicks, verdictLabel,
+          abstainDays, abstainPoolMeanExcess, byWeightSet, null, null, 0);
+    }
 
     /** 세트별 분해 이전 모양 — 기존 호출·테스트 호환용 */
     public VariantSummary(AdviceVariant variant, int advices, int picks, Double hitRate, Double meanExcess, Double seExcess, Double meanCostAdj,
@@ -62,8 +74,16 @@ public class AdvisorKpiService {
     }
   }
 
-  /** 가중치 세트 1개의 LONG 픽 KPI. weightSetId 가 null 이면 세트 없이 판단한 행(시드 전·수동) */
-  public record WeightSetSlice(Long weightSetId, int advices, int picks, Double hitRate, Double meanExcess) {
+  /**
+   * 가중치 세트 1개의 LONG 픽 KPI. weightSetId 가 null 이면 세트 없이 판단한 행(시드 전·수동).
+   * meanExcessEq(2026-12-21)는 그 세트 픽 중 동일가중 벤치 대비 초과가 있는 행의 평균(없으면 null).
+   */
+  public record WeightSetSlice(Long weightSetId, int advices, int picks, Double hitRate, Double meanExcess, Double meanExcessEq) {
+
+    /** 동일가중 벤치 이전 모양 — 기존 호출·테스트 호환용 */
+    public WeightSetSlice(Long weightSetId, int advices, int picks, Double hitRate, Double meanExcess) {
+      this(weightSetId, advices, picks, hitRate, meanExcess, null);
+    }
   }
 
   /** 국면 콜 요약 */
@@ -107,7 +127,8 @@ public class AdvisorKpiService {
   }
 
   /**
-   * 변형별 픽 KPI: 승률(초과수익>0), 평균 초과수익 ± se, 비용 차감 평균, 후보군 평균(LONG 픽이 있는 판단만), 부가가치(픽 − 후보군), 관망 판단 수·그날 후보군 평균.
+   * 변형별 픽 KPI: 승률(초과수익>0), 평균 초과수익 ± se, 비용 차감 평균, 후보군 평균(LONG 픽이 있는 판단만), 부가가치(픽 − 후보군), 관망 판단 수·그날 후보군 평균,
+   * 동일가중 벤치 대비 평균·승률·표본 수(같은 픽 행 중 excess_eq_ret 이 있는 것 — AVG·COUNT 가 NULL 을 건너뛰므로 기존 집계 조건·값은 그대로다).
    * kind·h 의 채점 행만 센다.
    */
   public VariantSummary variantSummary(AdviceVariant variant, LocalDate from, LocalDate to, AdviceKind kind, int horizonDays) {
@@ -116,7 +137,9 @@ public class AdvisorKpiService {
     Map<String, Object> pick = jdbc.queryForMap("""
         SELECT COUNT(DISTINCT a.advice_id) AS advices, COUNT(*) AS n,
                AVG(CASE WHEN s.excess_ret > 0 THEN 1.0 ELSE 0.0 END) AS hit_rate,
-               AVG(s.excess_ret) AS mean_excess, STDDEV_SAMP(s.excess_ret) AS sd_excess, AVG(s.cost_adj_excess) AS mean_cost_adj
+               AVG(s.excess_ret) AS mean_excess, STDDEV_SAMP(s.excess_ret) AS sd_excess, AVG(s.cost_adj_excess) AS mean_cost_adj,
+               COUNT(s.excess_eq_ret) AS eq_n, AVG(s.excess_eq_ret) AS mean_excess_eq,
+               AVG(CASE WHEN s.excess_eq_ret IS NULL THEN NULL WHEN s.excess_eq_ret > 0 THEN 1.0 ELSE 0.0 END) AS hit_rate_eq
         FROM tb_advisor_pick pk
                  JOIN tb_advisor_advice a ON a.advice_id = pk.advice_id
                  JOIN tb_advisor_candidate_score s ON s.advice_id = pk.advice_id AND s.ticker = pk.ticker AND s.horizon_days = :h
@@ -145,7 +168,8 @@ public class AdvisorKpiService {
     // 세트별 분해: 위 LONG 픽 집계와 같은 조건을 판단의 weight_set_id 로 나눈다
     List<WeightSetSlice> bySet = jdbc.query("""
         SELECT a.weight_set_id, COUNT(DISTINCT a.advice_id) AS advices, COUNT(*) AS n,
-               AVG(CASE WHEN s.excess_ret > 0 THEN 1.0 ELSE 0.0 END) AS hit_rate, AVG(s.excess_ret) AS mean_excess
+               AVG(CASE WHEN s.excess_ret > 0 THEN 1.0 ELSE 0.0 END) AS hit_rate, AVG(s.excess_ret) AS mean_excess,
+               AVG(s.excess_eq_ret) AS mean_excess_eq
         FROM tb_advisor_pick pk
                  JOIN tb_advisor_advice a ON a.advice_id = pk.advice_id
                  JOIN tb_advisor_candidate_score s ON s.advice_id = pk.advice_id AND s.ticker = pk.ticker AND s.horizon_days = :h
@@ -153,7 +177,7 @@ public class AdvisorKpiService {
           AND pk.direction = 'LONG' AND s.status <> 'MISSING' AND s.excess_ret IS NOT NULL
         GROUP BY a.weight_set_id ORDER BY a.weight_set_id NULLS FIRST
         """, p, (rs, i) -> new WeightSetSlice(rs.getObject("weight_set_id") == null ? null : rs.getLong("weight_set_id"), rs.getInt("advices"),
-        rs.getInt("n"), d(rs.getObject("hit_rate")), d(rs.getObject("mean_excess"))));
+        rs.getInt("n"), d(rs.getObject("hit_rate")), d(rs.getObject("mean_excess")), d(rs.getObject("mean_excess_eq"))));
     int n = ((Number) pick.get("n")).intValue();
     Double mean = d(pick.get("mean_excess"));
     Double sd = d(pick.get("sd_excess"));
@@ -161,7 +185,8 @@ public class AdvisorKpiService {
     Double poolMean = d(pool.get("mean_excess"));
     return new VariantSummary(variant, ((Number) pick.get("advices")).intValue(), n, d(pick.get("hit_rate")), mean, se, d(pick.get("mean_cost_adj")),
         poolMean, mean == null || poolMean == null ? null : mean - poolMean, d(avoid.get("mean_excess")), ((Number) avoid.get("n")).intValue(),
-        verdictLabel(kind), ((Number) pool.get("abstain_days")).intValue(), d(pool.get("abstain_mean_excess")), bySet);
+        verdictLabel(kind), ((Number) pool.get("abstain_days")).intValue(), d(pool.get("abstain_mean_excess")), bySet,
+        d(pick.get("mean_excess_eq")), d(pick.get("hit_rate_eq")), ((Number) pick.get("eq_n")).intValue());
   }
 
   /**

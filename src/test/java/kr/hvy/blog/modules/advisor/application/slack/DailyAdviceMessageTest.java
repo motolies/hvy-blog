@@ -184,6 +184,29 @@ class DailyAdviceMessageTest {
     assertThat(DailyAdviceMessage.quoted(null)).isEmpty();
   }
 
+  @Test
+  @DisplayName("근거 비율(2026-12-21): 데이터 기준 section 끝에 한 줄로 붙고 블록 수는 그대로다. 비율이 없으면(null·미전달) 줄을 생략한다")
+  void evidenceLineInDataSection() {
+    AdviceHeader header = AdviceHeader.builder().adviceId(1L).runId(1L).baseDate(LocalDate.of(2026, 12, 21)).adviceKind(AdviceKind.DAILY)
+        .variant(AdviceVariant.LIVE).horizonDays(5).regimeCode(MarketRegimeCode.NEUTRAL)
+        .entryDate(LocalDate.of(2026, 12, 22)).exitDate(LocalDate.of(2026, 12, 29)).build();
+    DailyAdviceMessage without = DailyAdviceMessage.builder().header(header).picks(List.of()).candidates(Map.of()).scoreboardLines(List.of()).runId(1L).build();
+    DailyAdviceMessage with = DailyAdviceMessage.builder().header(header).picks(List.of()).candidates(Map.of()).scoreboardLines(List.of()).runId(1L)
+        .evidence(new kr.hvy.blog.modules.advisor.application.service.EvidenceRatio(0.20414, 11, 5)).build();
+
+    assertThat(with.evidenceText()).isEqualTo("*근거 비율*  0.20 · 검증 시그널 11개 중 5개 배수 0");
+    assertThat(with.dataText()).startsWith(without.dataText()).endsWith(System.lineSeparator() + with.evidenceText());
+    assertThat(with.dataText()).contains("*적용 구간*  12-22(화) 시가 진입");
+    assertThat(with.toBlocks()).as("기존 section 에 붙어 블록이 늘지 않는다").hasSameSizeAs(without.toBlocks());
+
+    assertThat(without.evidenceText()).isNull();
+    assertThat(without.dataText()).doesNotContain("근거 비율");
+    DailyAdviceMessage noRatio = DailyAdviceMessage.builder().header(header).picks(List.of()).candidates(Map.of()).scoreboardLines(List.of()).runId(1L)
+        .evidence(new kr.hvy.blog.modules.advisor.application.service.EvidenceRatio(null, 0, 0)).build();
+    assertThat(noRatio.evidenceText()).isNull();
+    assertThat(noRatio.dataText()).isEqualTo(without.dataText());
+  }
+
   private static String text(LayoutBlock block) {
     if (block instanceof SectionBlock s && s.getText() instanceof MarkdownTextObject m) {
       return m.getText();

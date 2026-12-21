@@ -14,7 +14,9 @@ import kr.hvy.blog.modules.stock.client.dto.KisOverseasIndexChartResponse;
 import kr.hvy.blog.modules.stock.client.dto.KisHolidayResponse;
 import kr.hvy.blog.modules.stock.client.dto.KisIndexChartResponse;
 import kr.hvy.blog.modules.stock.client.dto.KisIndexPriceResponse;
+import kr.hvy.blog.modules.stock.client.dto.KisInvestOpinionResponse;
 import kr.hvy.blog.modules.stock.client.dto.KisInvestorDailyResponse;
+import kr.hvy.blog.modules.stock.client.dto.KisLoanTransResponse;
 import kr.hvy.blog.modules.stock.client.dto.KisMarketInvestorResponse;
 import kr.hvy.blog.modules.stock.client.dto.KsdInfoPage;
 import kr.hvy.blog.modules.stock.client.dto.KisPriceResponse;
@@ -120,4 +122,18 @@ public interface KisMarketDataPort {
    * 시장별 투자자매매동향(일별): 기준일 기준 (FHPTJ04040000, 연속조회 없음). 호출당 일수는 실측 항목.
    */
   List<KisMarketInvestorResponse.Row> fetchMarketInvestorDaily(MarketType market, LocalDate baseDate, KisCallContext context);
+
+  /**
+   * 국내주식 종목투자의견 [from, to] (국내주식-188, FHKST663300C0, tr_cont 연속조회). 도구 섀도(LLM_TOOLS)의 investOpinions 도구가 쓴다.
+   * TR ID·경로·파라미터·응답 배열·연속조회는 KIS 공식 예제로 확인했다(2026-12-21, 근거 URL 은 KisRestMarketDataAdapter.INVEST_OPINION_PATH javadoc).
+   * 실계정 실측 전이다 — 의견 코드표·괴리 필드 단위는 미확인(KisInvestOpinionManualTest 로 확인).
+   */
+  List<KisInvestOpinionResponse.Row> fetchInvestOpinion(String ticker, LocalDate from, LocalDate to, KisCallContext context);
+
+  /**
+   * 종목별 일별 대차거래추이 [from, to] (국내주식-135, HHPST074500C0, 호출당 최대 100건 — 기간을 옮겨 다시 부른다). 도구 섀도(LLM_TOOLS)의 loanTransactions 도구가 쓴다.
+   * TR ID·경로·파라미터·응답 배열(output1)은 KIS 공식 예제로 확인했다(2026-12-21, 근거 URL 은 KisRestMarketDataAdapter.LOAN_TRANS_PATH javadoc).
+   * 실계정 실측 전이다 — 조회구분 값(종목 단위로 3 을 보낸다)과 잔고 금액 단위는 미확인(KisLoanTransManualTest 로 확인).
+   */
+  List<KisLoanTransResponse.Row> fetchLoanTransDaily(String ticker, LocalDate from, LocalDate to, KisCallContext context);
 }

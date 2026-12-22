@@ -167,6 +167,17 @@ class MorningAdviceGuardTest {
     assertThat(legacy.stats()).doesNotContainKeys("policyCappedConviction", "policyTruncatedLong", "policyVersion");
   }
 
+  @Test
+  @DisplayName("결정 중복과 잘못된 조치, 짧은 사유와 ADD 근거는 모두 재요청 대상이다")
+  void incompleteActions() {
+    MorningAdviceResponse response = new MorningAdviceResponse(
+        List.of(decision("000001", "BAD", ""), decision("000001", "KEEP", "중복"), decision("000002", "DROP", "")),
+        List.of(addition("000005", "LONG", "0.60", "")), "밤사이 시장 데이터와 저녁 선정 근거를 비교했습니다.");
+    var result = guard.validate(response, evening.subList(0, 2), candidates);
+    assertThat(AdviceCompleteness.morningReasons(result)).containsExactlyInAnyOrder(
+        "duplicateDecision", "badAction", "reason:000001", "reason:000002", "reason:000005", "thesis:000005", "risk:000005");
+  }
+
   private static PickRow pick(String ticker, int rank, PickDirection direction, double conviction) {
     return PickRow.builder().ticker(ticker).pickRank(rank).direction(direction).conviction(conviction).thesis("thesis-" + ticker).riskNote("risk")
         .cited(List.of()).citedNews(List.of()).build();

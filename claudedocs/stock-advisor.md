@@ -275,16 +275,16 @@ M1~M8 은 브랜치 스택 한 줄이다: `e9dc4f2`(M1) → `07dd2d2`(M2) → `3
 - 스크리닝 로그 `스크리닝: base=…, pickUniverse=KOSPI200, universe=…, cut=…, eligible=…, candidates=…` 의 `eligible` 이 필터 뒤 후보 수다.
 - Slack 종목 헤딩에 "유니버스: KOSPI200" 이 붙고, run 메타에 `pickUniverse` 가 남는다.
 
-**M4 아침 재판정(advice-morning-v1).** 저녁 DAILY LIVE 를 **같은 base_date·같은 진입/청산 창**으로 다시 본다. 그래서 `MORNING − DAILY` 가 밤사이 정보의 가치를 재는 대응 비교가 된다(섀도 불필요).
+**M4 아침 재판정(morning-v4).** 저녁 DAILY LIVE 를 **같은 base_date·같은 진입/청산 창**으로 다시 본다. 그래서 `MORNING − DAILY` 가 밤사이 정보의 가치를 재는 대응 비교가 된다(섀도 불필요).
 
-- 입력: 저녁 입력 스냅샷 + 밤사이 블록(미국 r1·β 갭·환율·섹터 연동 심볼 z·07:30 점검). 미국 데이터는 현지일 < 오늘만 쓴다. r1 은 국내 직전 거래일 이후 미국 세션들의 누적 수익률이다(§1.2).
-- LLM 은 **매일** 호출한다. 트리거(|예상 갭| ≥ σ₁d, 섹터 연동 |z| ≥ `morning.sector-sigma-multiple`(2.0), CAUTION)는 호출 여부를 가르지 않고 `diff_json.triggers` 에만 남긴다.
-- 가드 `MorningAdviceGuard`
-  - KEEP/DROP 은 저녁 픽 안에서, ADD 는 저녁 후보 − 픽 안에서만 허용한다.
-  - 결정이 빠진 픽은 KEEP 으로 채운다.
-  - 하한 미달이면 DROP 을 되돌린다.
-  - 상한·AVOID 초과는 ADD 부터 뺀다.
-  - 저녁 `regime_json.policy` 를 그대로 적용한다(§1.7).
+- 07:30 규칙 점검은 시장 움직임만 설명한다. 지수 방향과 예상 갭 채점은 기존과 같다.
+- 07:40에는 저녁 총평·국면 근거·각 선정 근거 20자 이상, 위험 요인 10자 이상을 확인한다. 후보와 입력 스냅샷도 필요하다. 정상 관망은 ADD가 가능하지만 저녁 모델 오류로 관망한 경우(`guard_json.incomplete`)에는 재판정하지 않는다.
+- 미국 현지일이 국내 직전 거래일 이상, 오늘 미만인 주 지수(기본 SPX·COMP) 수익률이 하나 이상 필요하다. 오래된 심볼은 제외하고 `missingSymbols`에 기록한다. 환율·섹터만 갱신되면 생략한다. 휴장과 수집 결측은 이 조건만으로 구분하지 않는다.
+- 유효한 입력이 있으면 변동이 작아도 호출한다. 갭·섹터·CAUTION 트리거는 사후 분석용이다. 갭 비교와 Slack에는 `morning.sigma-basis`(기본 GAP)를 적용한다.
+- 저녁 종목마다 KEEP 또는 DROP 한 번, ADD는 남은 저녁 후보 안에서만 허용한다. 정상적인 전부 DROP도 채점한다. 저녁 정책 한도는 그대로 적용한다.
+- 결정 누락·중복·오류, 총평 또는 ADD 논거 20자 미만, 조치 사유 또는 ADD 위험 요인 10자 미만이면 08:50 전에 한 번 재요청한다. 실행 메타의 `judgeAttempts`, `validation1`, `validation2`로 확인한다.
+- 입력 부족은 SKIPPED, 재요청 실패나 불완전 응답 반복은 PARTIAL이다. MORNING 행을 생성하지 않고 #hvy-advisor에 사유만 안내한다. 근거 누락과 응답 오류는 #hvy-notify에도 알린다. 수집이 복구되면 마감 전 기존 MORNING 저장 여부를 확인하고 관리자 잡으로 재실행할 수 있다.
+- 배포 후 5거래일간 실행 상태·생략 사유·재요청 성공률·비용·대응 채점 건수를 점검한다. 채점은 각 평가 구간 만료 후 확인한다.
 - 저장
   - `parent_advice_id`(저녁 id)
   - `diff_json{parentAdviceId, keep, add, drop, triggers, usDate}`

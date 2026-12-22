@@ -52,6 +52,18 @@ class AdvisorNotifierTest {
   }
 
   @Test
+  @DisplayName("아침 미실행 사유는 추천 채널에 멘션 없이 보낸다")
+  void morningNotice() {
+    Notify notify = mock(Notify.class);
+    when(notify.sendMessage(any(NotifyRequest.class))).thenReturn(true);
+    assertThat(new AdvisorNotifier(Optional.of(notify)).morningNotice("재판정 생략")).isTrue();
+    ArgumentCaptor<NotifyRequest> captor = ArgumentCaptor.forClass(NotifyRequest.class);
+    verify(notify).sendMessage(captor.capture());
+    assertThat(captor.getValue().getChannel()).isEqualTo(SlackChannel.ADVISOR.getChannel());
+    assertThat(captor.getValue().isNotify()).isFalse();
+  }
+
+  @Test
   @DisplayName("alert: Slack 이 받으면 true — error=true 는 #hvy-error + 멘션, false 는 #hvy-notify")
   void alert_전달되면_true() {
     Notify notify = mock(Notify.class);

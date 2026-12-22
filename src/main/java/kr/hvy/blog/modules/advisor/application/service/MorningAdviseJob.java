@@ -46,15 +46,15 @@ import org.springframework.transaction.support.TransactionTemplate;
  * 아침 재판정 (MORNING_ADVISE, 평일 07:40 KST — 07:30 MORNING_CHECK 뒤, 08:50 발행 마감).
  * <pre>
  * 게이트(영업일·마감·직전 영업일 DAILY LIVE·중복·저녁 입력 스냅샷·저녁 후보) → 밤사이 블록(미국 r1·β 갭·환율·섹터 연동 심볼·07:30 점검) →
- * LLM 판단(strict, 매일 호출) → 가드(KEEP/DROP 은 저녁 픽, ADD 는 저녁 후보) → MORNING LIVE 저장(parent·diff_json·픽 action) → Slack 발행
+ * LLM 판단(strict, 신규 세션 필요) → 가드(KEEP/DROP 은 저녁 픽, ADD 는 저녁 후보) → MORNING LIVE 저장(parent·diff_json·픽 action) → Slack 발행
  * </pre>
  * 매수 전용(morning-v2, 2026-09-27): 저녁이 관망(0픽)이어도 재판정한다(ADD 만 가능). 전부 DROP 한 0픽 아침도 정상 저장·발행한다.
  * 저녁과 <b>같은 base_date·진입(D+1 시가)·청산 창</b>이라 ScoreJob 이 같은 창으로 채점하고, 같은 기준일 MORNING − DAILY 픽 평균 초과가 곧
  * 밤사이 정보의 가치를 재는 대응 비교다(AdvisorKpiService.morningVsDaily). 그래서 섀도가 필요 없다.
  * <p>
  * 룩어헤드 경계: 미국 데이터는 현지일 &lt; 오늘(= us_date ≤ 오늘−1, SQL 과 여기서 한 번 더), 국내 데이터(β·σ)는 저녁 기준일 이하만.
- * 트리거 플래그(|예상 갭| ≥ σ₁d, 섹터 연동 심볼 |z| ≥ 2, 07:30 CAUTION)는 LLM 호출 여부를 가르지 않고 diff_json.triggers 에만 남겨
- * 트리거일/비트리거일 사후 분석에 쓴다(2026-09-25 사용자 결정 — 매일 호출).
+ * 트리거 플래그(|예상 갭| ≥ 설정 σ, 섹터 연동 심볼 |z| ≥ 2, 07:30 CAUTION)는 LLM 호출 여부를 가르지 않고 diff_json.triggers 에만 남겨
+ * 트리거일/비트리거일 사후 분석에 쓴다(2026-09-25 사용자 결정 — 유효한 입력일 때 매일 호출).
  */
 @Slf4j
 @Component
@@ -143,8 +143,21 @@ public class MorningAdviseJob implements AdvisorJob {
     // 매수 전용(morning-v2): 저녁이 관망(0픽)이어도 후보가 있으면 재판정한다 — 밤사이 정보로 ADD 만 가능하다
     List<PickRow> eveningPicks = adviceWriter.picks(evening.adviceId());
     List<CandidateRow> candidates = adviceWriter.candidates(evening.adviceId());
-    if (snapshot.isEmpty() || candidates.isEmpty()) {
-      execution.skip("저녁 입력 스냅샷 또는 후보가 없습니다 (advice=" + evening.adviceId() + ", run=" + evening.runId() + ")");
+    Map<String, Object> eveningInput = snapshot.map(row -> AdvisorJson.readMap(row.userPayload())).orElse(Map.of());
+    if (candidates.isEmpty() || !hasCandidates(eveningInput)) {
+      unavailable(execution, evening, "저녁 입력 스냅샷 또는 후보가 없습니다.", true);
+      return;
+    }
+    List<String> missing = AdviceCompleteness.reasons(evening.summary(), evening.regimeRationale(), eveningPicks);
+    if (evening.guard() != null && evening.guard().containsKey("incomplete")) {
+      missing.add("incomplete");
+    }
+    if (!missing.isEmpty()) {
+      execution.putMetadata("eveningIncomplete", missing);
+      String reason = missing.contains("incomplete") ? "저녁 모델 응답 오류로 관망 처리됐습니다."
+          : "저녁 판단 근거가 불충분합니다. " + String.join(", ", missing).replace("thesis:", "선정 근거 ")
+              .replace("risk:", "위험 요인 ").replace("summary", "총평").replace("rationale", "국면 근거");
+      unavailable(execution, evening, reason, true);
       return;
     }
     execution.putMetadata("eveningPicks", eveningPicks.size());
@@ -160,34 +173,32 @@ public class MorningAdviseJob implements AdvisorJob {
       execution.warn("오늘 이후 현지일 미국 행 " + overnight.lookaheadDropped() + "건을 입력에서 뺐습니다(룩어헤드 방어)");
     }
 
-    // ② 프롬프트·스키마 → ③ 판단(필수, 매일 호출) → ④ 가드
-    String payload = AdvisorJson.write(payload(evening, snapshot.get(), eveningPicks, candidates, overnight));
+    execution.putMetadata("missingSymbols", overnight.json().get("missingSymbols"));
+    if (overnight.usClosed()) {
+      unavailable(execution, evening, "신규 미국 주 지수 데이터가 없습니다.", false);
+      return;
+    }
+
+    // ② 프롬프트·스키마 → ③ 판단(필수, 유효한 입력일 때 매일 호출) → ④ 가드
+    String payload = AdvisorJson.write(payload(evening, eveningInput, eveningPicks, candidates, overnight));
     List<String> pickTickers = eveningPicks.stream().map(PickRow::ticker).toList();
     List<String> candidateTickers = candidates.stream().map(CandidateRow::ticker).toList();
     List<String> addable = candidateTickers.stream().filter(t -> !pickTickers.contains(t)).toList();
     String schema = MorningAdviceSchemaFactory.schemaJson(pickTickers, addable, candidateTickers);
     execution.putMetadata("promptChars", payload.length());
-    AtomicReference<MarketJudgeClient.CallResult<MorningAdviceResponse>> called = new AtomicReference<>();
-    steps.runOrThrow("JUDGE", () -> called.set(judge.call(prompts.morningSystem(), payload, schema, MorningAdviceResponse.class)));
-    MarketJudgeClient.CallResult<MorningAdviceResponse> jr = called.get();
-    execution.recordLlmUsage(jr.provider(), jr.model(), PromptResources.MORNING_VERSION, jr.usage(), jr.reasoningTokens(), jr.cachedTokens());
-    // M6: 아침은 국면을 다시 판단하지 않는다 — 저녁이 확정한 정책 표 한도(regime_json.policy)를 같은 표로 적용한다. M6 이전 저녁은 null(기존 규칙)
     MarketRegime.Policy policy = evening.regime() == null ? null : evening.regime().policy();
-    MorningAdviceGuard.Result guarded = guard.validate(jr.value(), eveningPicks, candidates, policy);
+    Optional<Judgment> valid = judgeWithRetry(execution, steps, evening, payload, schema, eveningPicks, candidates, policy);
+    if (valid.isEmpty()) {
+      return;
+    }
+    Judgment judgment = valid.get();
+    MarketJudgeClient.CallResult<MorningAdviceResponse> jr = judgment.call();
+    MorningAdviceGuard.Result guarded = judgment.result();
     Map<String, Object> guardJson = new LinkedHashMap<>(guarded.stats());
     if (!guarded.violations().isEmpty()) {
       guardJson.put("violations", guarded.violations());
     }
     execution.putMetadata("guard", guardJson);
-
-    // 판단 중에 마감이 지났으면 저장하지 않는다 — "08:50 이후 생성된 MORNING 판단 0건" 을 불변식으로 유지한다(호출 비용은 이미 기록됨)
-    late = pastDeadline(today);
-    if (late.isPresent()) {
-      promptInputs.upsert(new PromptInputRow(execution.runId(), AdviceVariant.LIVE, PromptResources.MORNING_VERSION, prompts.morningSha256(), payload,
-          AdvisorJson.write(jr.options()), jr.rawText()));
-      execution.skip("판단 도중 " + late.get());
-      return;
-    }
 
     // ⑤ 저장 (필수): 후보는 저녁 스냅샷 복사(같은 후보군 → 픽−후보군 비교가 저녁과 같은 모집단), 픽 = KEEP + ADD
     Map<String, Object> diff = diffJson(evening, guarded, overnight);
@@ -208,8 +219,7 @@ public class MorningAdviseJob implements AdvisorJob {
       adviceId[0] = adviceWriter.insertHeader(header);
       adviceWriter.insertCandidates(adviceId[0], candidates);
       adviceWriter.insertPicks(adviceId[0], guarded.picks());
-      promptInputs.upsert(new PromptInputRow(execution.runId(), AdviceVariant.LIVE, PromptResources.MORNING_VERSION, prompts.morningSha256(), payload,
-          AdvisorJson.write(jr.options()), jr.rawText()));
+      promptInputs.upsert(judgment.input());
     }));
     execution.putMetadata("adviceId", adviceId[0]);
     execution.putMetadata("picks", guarded.picks().size());
@@ -232,6 +242,81 @@ public class MorningAdviseJob implements AdvisorJob {
         execution.markPartial("아침 재판정 Slack 발행 실패 — 판단은 저장됨 (advice=" + adviceId[0] + ")");
       }
     });
+  }
+
+  /** 빈 JSON이나 후보 행이 없는 스냅샷은 재검토할 수 없다. */
+  private static boolean hasCandidates(Map<String, Object> input) {
+    return input.get("candidates") instanceof Map<?, ?> candidates
+        && candidates.get("rows") instanceof List<?> rows && !rows.isEmpty();
+  }
+
+  /** 입력 부족은 건너뛰고, 응답 불량은 PARTIAL 종료 알림을 이용한다. */
+  private void unavailable(AdvisorExecution execution, AdviceHeader evening, String reason, boolean alert) {
+    execution.skip(reason);
+    notice(execution, evening, reason, alert);
+  }
+
+  /** 추천이 없음을 안내하고 안내 전송 실패는 별도로 기록한다. */
+  private void notice(AdvisorExecution execution, AdviceHeader evening, String reason, boolean alert) {
+    String text = String.format("아침 재판정 미실행 · 저녁 %s (advice=%d, run=%d)%n%s%n아침 채점 제외",
+        evening.baseDate(), evening.adviceId(), execution.runId(), reason);
+    boolean sent = notifier.morningNotice(text);
+    execution.putMetadata("noticeSent", sent);
+    if (!sent) {
+      execution.warn("아침 재판정 미실행 안내 전송 실패");
+    }
+    if (alert || (!sent && execution.isSkipped())) {
+      notifier.alert(sent ? text : text + " (안내 전송 실패)", false);
+    }
+  }
+
+  private record Judgment(MarketJudgeClient.CallResult<MorningAdviceResponse> call, MorningAdviceGuard.Result result, PromptInputRow input) {
+  }
+
+  /** 첫 호출 오류는 기존처럼 실패시킨다. 검증 실패에 한해 마감 전에 한 번만 보정 요청한다. */
+  private Optional<Judgment> judgeWithRetry(AdvisorExecution execution, AdvisorSteps steps, AdviceHeader evening, String payload,
+      String schema, List<PickRow> picks, List<CandidateRow> candidates, MarketRegime.Policy policy) {
+    List<String> reasons = List.of();
+    PromptInputRow last = null;
+    for (int attempt = 1; attempt <= 2; attempt++) {
+      if (pastDeadline(execution.baseDate()).isPresent()) {
+        break;
+      }
+      String system = prompts.morningSystem() + (attempt == 1 ? "" : "\n직전 응답의 오류를 고쳐 전체를 다시 작성한다. " + reasons);
+      AtomicReference<MarketJudgeClient.CallResult<MorningAdviceResponse>> called = new AtomicReference<>();
+      Runnable request = () -> called.set(judge.call(system, payload, schema, MorningAdviceResponse.class));
+      execution.putMetadata("judgeAttempts", attempt);
+      if (attempt == 1) {
+        steps.runOrThrow("JUDGE", request);
+      } else if (!steps.run("JUDGE_RETRY", request)) {
+        break;
+      }
+      var call = called.get();
+      execution.recordLlmUsage(call.provider(), call.model(), PromptResources.MORNING_VERSION, call.usage(), call.reasoningTokens(), call.cachedTokens());
+      last = new PromptInputRow(execution.runId(), AdviceVariant.LIVE, PromptResources.MORNING_VERSION, PromptResources.sha256(system),
+          payload, AdvisorJson.write(call.options()), call.rawText());
+      MorningAdviceGuard.Result result = guard.validate(call.value(), picks, candidates, policy);
+      reasons = AdviceCompleteness.morningReasons(result);
+      execution.putMetadata("validation" + attempt, reasons);
+      if (pastDeadline(execution.baseDate()).isPresent()) {
+        break;
+      }
+      if (reasons.isEmpty()) {
+        return Optional.of(new Judgment(call, result, last));
+      }
+    }
+    if (last != null) {
+      promptInputs.upsert(last);
+    }
+    Optional<String> deadline = pastDeadline(execution.baseDate());
+    if (deadline.isPresent()) {
+      unavailable(execution, evening, deadline.get(), false);
+    } else {
+      String reason = "재요청 후에도 종목별 조치와 근거를 모두 확인할 수 없습니다.";
+      execution.markPartial(reason);
+      notice(execution, evening, reason, false);
+    }
+    return Optional.empty();
   }
 
   /**
@@ -275,7 +360,9 @@ public class MorningAdviseJob implements AdvisorJob {
         dropped++;
         continue;
       }
-      us.put(symbol, o);
+      if (!o.date().isBefore(base) && o.r1() != null && Double.isFinite(o.r1())) {
+        us.put(symbol, o);
+      }
     }
     LocalDate usDate = primary.values().stream().map(us::get).filter(o -> o != null).map(GlobalLinkService.Overnight::date)
         .max(LocalDate::compareTo).orElse(null);
@@ -285,6 +372,7 @@ public class MorningAdviseJob implements AdvisorJob {
     Map<String, Object> json = new LinkedHashMap<>();
     json.put("usDate", usDate == null ? null : usDate.toString());
     json.put("usClosed", usClosed);
+    json.put("missingSymbols", symbols.stream().filter(symbol -> !us.containsKey(symbol)).toList());
     Map<String, Object> usJson = new LinkedHashMap<>();
     for (Map.Entry<String, GlobalLinkService.Overnight> e : us.entrySet()) {
       Map<String, Object> m = new LinkedHashMap<>();
@@ -310,7 +398,7 @@ public class MorningAdviseJob implements AdvisorJob {
       Double gapEst = beta == null || usR1 == null ? null : beta * usR1;
       Double sigma1d = links.sigma1d(code, base);
       Double sigmaGap = links.sigmaGap(code, base);
-      // 트리거 임계는 아침 점검과 같은 σ(sigma-basis, 기본 GAP — 2026-10-16). payload 는 sigma1d·sigmaGap 둘 다 싣고 morning-v3 는 sigmaGap 으로 평소 범위를 읽는다
+      // 트리거와 프롬프트, Slack이 동일한 표준편차를 사용한다.
       Double sigma = properties.getMorning().getSigmaBasis() == AdvisorProperties.Morning.SigmaBasis.CLOSE ? sigma1d : sigmaGap;
       Map<String, Object> m = new LinkedHashMap<>();
       m.put("index", code);
@@ -318,6 +406,8 @@ public class MorningAdviseJob implements AdvisorJob {
       m.put("beta", round(beta));
       m.put("usR1", round(usR1));
       m.put("gapEst", round(gapEst));
+      m.put("sigmaBasis", properties.getMorning().getSigmaBasis().name());
+      m.put("sigma", sigma != null && sigma > 0 ? round(sigma) : null);
       m.put("sigma1d", round(sigma1d));
       m.put("sigmaGap", round(sigmaGap));
       gaps.add(m);
@@ -355,7 +445,10 @@ public class MorningAdviseJob implements AdvisorJob {
     json.put("sectorSymbols", sectorJson);
 
     // 07:30 규칙 점검 (없으면 생략 — 점검 잡이 꺼졌거나 늦어도 재판정은 돈다)
-    Optional<MorningCheckRow> check = morningChecks.findByAdvice(evening.adviceId());
+    Optional<MorningCheckRow> check = morningChecks.findByAdvice(evening.adviceId())
+        .filter(c -> usDate != null && usDate.equals(c.usDate()))
+        .filter(c -> c.gapKospi() == null || us.containsKey(primary.get("0001")))
+        .filter(c -> c.gapKosdaq() == null || us.containsKey(primary.get("1001")));
     check.ifPresent(c -> {
       Map<String, Object> m = new LinkedHashMap<>();
       m.put("verdict", c.verdict() == null ? null : c.verdict().getCode());
@@ -379,7 +472,7 @@ public class MorningAdviseJob implements AdvisorJob {
   /**
    * 사용자 메시지: 저녁 입력 원문(스냅샷) + 저녁 판단 요약 + 저녁 픽 + 밤사이 블록. 트리거 플래그는 싣지 않는다(사후 분석용 메타이지 판단 입력이 아니다).
    */
-  static Map<String, Object> payload(AdviceHeader evening, PromptInputRow snapshot, List<PickRow> eveningPicks, List<CandidateRow> candidates,
+  static Map<String, Object> payload(AdviceHeader evening, Map<String, Object> eveningInput, List<PickRow> eveningPicks, List<CandidateRow> candidates,
       Overnight overnight) {
     Map<String, CandidateRow> byTicker = candidates.stream().collect(Collectors.toMap(CandidateRow::ticker, Function.identity(), (a, b) -> a));
     Map<String, Object> p = new LinkedHashMap<>();
@@ -388,7 +481,7 @@ public class MorningAdviseJob implements AdvisorJob {
     window.put("entry", evening.entryDate() == null ? null : evening.entryDate().toString());
     window.put("exit", evening.exitDate() == null ? null : evening.exitDate().toString());
     p.put("window", window);
-    p.put("evening", AdvisorJson.readMap(snapshot.userPayload()));
+    p.put("evening", eveningInput);
     Map<String, Object> advice = new LinkedHashMap<>();
     advice.put("regime", evening.regimeCode() == null ? null : evening.regimeCode().getCode());
     advice.put("kospiDir", evening.kospiDir() == null ? null : evening.kospiDir().getCode());
@@ -466,8 +559,9 @@ public class MorningAdviseJob implements AdvisorJob {
     lines.add(head + (parts.isEmpty() ? "" : ": " + String.join(" · ", parts)));
     for (Map<String, Object> g : (List<Map<String, Object>>) json.getOrDefault("gaps", List.of())) {
       if (g.get("gapEst") instanceof Number gap) {
-        Object sigma = g.get("sigma1d");
-        lines.add(String.format("%s 예상 갭 %+.2f%% (σ %s)", "0001".equals(g.get("index")) ? "KOSPI" : "KOSDAQ", gap.doubleValue() * 100,
+        Object sigma = g.get("sigma");
+        lines.add(String.format("%s 예상 갭 %+.2f%% (%s σ %s)", "0001".equals(g.get("index")) ? "KOSPI" : "KOSDAQ", gap.doubleValue() * 100,
+            "GAP".equals(g.get("sigmaBasis")) ? "갭" : "종가",
             sigma instanceof Number s ? String.format("%.2f%%", s.doubleValue() * 100) : "-"));
       }
     }

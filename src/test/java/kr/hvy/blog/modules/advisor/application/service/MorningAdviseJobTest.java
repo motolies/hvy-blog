@@ -71,7 +71,7 @@ class MorningAdviseJobTest {
   /** 07:40 KST = 22:40 UTC 전날 */
   private final Instant at0740 = Instant.parse("2026-09-24T22:40:00Z");
   private final AdviceHeader evening = AdviceHeader.builder().adviceId(900L).runId(55L).baseDate(base).adviceKind(AdviceKind.DAILY)
-      .variant(AdviceVariant.LIVE).horizonDays(5).kospiDir(DirectionCall.UP).kosdaqDir(DirectionCall.NEUTRAL).pUp(0.7).summary("저녁 총평")
+      .variant(AdviceVariant.LIVE).horizonDays(5).kospiDir(DirectionCall.UP).kosdaqDir(DirectionCall.NEUTRAL).pUp(0.7).summary("저녁 종합 판단으로 시장 전반의 상승 가능성을 봤습니다.").regimeRationale("시장 수급과 추세를 종합해 중립으로 판단했습니다.")
       .entryDate(LocalDate.of(2026, 9, 25)).exitDate(LocalDate.of(2026, 10, 1)).weightSetId(3L).dataQuality(DataQuality.OK)
       .dataAsOf(Map.of("domestic", "2026-09-24")).build();
   private final List<PickRow> eveningPicks = List.of(
@@ -88,9 +88,10 @@ class MorningAdviseJobTest {
     when(adviceWriter.candidates(900L)).thenReturn(candidates);
     when(adviceWriter.insertHeader(any())).thenReturn(901L);
     when(promptInputs.find(55L, AdviceVariant.LIVE)).thenReturn(Optional.of(new PromptInputRow(55L, AdviceVariant.LIVE, "advice-v7", "sha",
-        "{\"asOf\":\"2026-09-24\",\"candidates\":{\"columns\":[\"tkr\"]}}", "{}", "{}")));
+        "{\"asOf\":\"2026-09-24\",\"candidates\":{\"columns\":[\"tkr\"],\"rows\":[[\"000001\"]]}}", "{}", "{}")));
     when(morningChecks.findByAdvice(900L)).thenReturn(Optional.empty());
     when(notifier.publish(any())).thenReturn(true);
+    when(notifier.morningNotice(anyString())).thenReturn(true);
     // 미국: 기준일 현지일(정상 밤사이) 세션 + 오늘 현지일 행(수집 시계 오류 흉내 — 들어가면 룩어헤드)
     when(links.overnight(anyList(), eq(today))).thenReturn(Map.of(
         "SPX", new GlobalLinkService.Overnight("SPX", base, 0.004),
@@ -105,11 +106,11 @@ class MorningAdviseJobTest {
         new GlobalLinkService.SectorMove("XBI", "BIO", today, 0.20, 0.02)));
     when(judge.call(anyString(), anyString(), anyString(), eq(MorningAdviceResponse.class))).thenReturn(callResult(new MorningAdviceResponse(
         List.of(new MorningAdviceResponse.Decision("000001", "KEEP", "SOX 강세가 thesis 지지"),
-            new MorningAdviceResponse.Decision("000002", "DROP", "밤사이 역풍"),
-            new MorningAdviceResponse.Decision("000003", "KEEP", "변화 없음")),
-        List.of(new MorningAdviceResponse.Addition("000004", "LONG", "0.60", "근거", "리스크", "밤사이 수혜"),
-            new MorningAdviceResponse.Addition("999999", "LONG", "0.60", "근거", "리스크", "후보 밖")),
-        "요약")));
+            new MorningAdviceResponse.Decision("000002", "DROP", "밤사이 관련 업종의 급락으로 역풍"),
+            new MorningAdviceResponse.Decision("000003", "KEEP", "관련 업종 변동이 평소 범위 안에 있음")),
+        List.of(new MorningAdviceResponse.Addition("000004", "LONG", "0.60", "기관 매수와 업종 상승으로 실적 개선이 기대됩니다.", "업종 급락 시 동반 하락 위험", "밤사이 업종 급등에 따른 수혜"),
+            new MorningAdviceResponse.Addition("999999", "LONG", "0.60", "기관 매수와 업종 상승으로 실적 개선이 기대됩니다.", "업종 급락 시 동반 하락 위험", "후보 밖")),
+        "밤사이 지수와 섹터 신호를 반영해 일부 조정했습니다.")));
   }
 
   @Test
@@ -129,12 +130,12 @@ class MorningAdviseJobTest {
     assertThat(saved.exitDate()).isEqualTo(evening.exitDate());
     assertThat(saved.horizonDays()).isEqualTo(5);
     assertThat(saved.parentAdviceId()).isEqualTo(900L);
-    assertThat(saved.promptVersion()).isEqualTo(PromptResources.MORNING_VERSION).isEqualTo("morning-v3");
+    assertThat(saved.promptVersion()).isEqualTo(PromptResources.MORNING_VERSION).isEqualTo("morning-v4");
     assertThat(saved.kospiDir()).as("아침은 국면을 다시 판단하지 않는다 — 국면 콜 채점이 중복되지 않게 비운다").isNull();
 
     @SuppressWarnings("unchecked")
     List<Map<String, Object>> drops = (List<Map<String, Object>>) saved.diffJson().get("drop");
-    assertThat(drops).singleElement().satisfies(d -> assertThat(d).containsEntry("ticker", "000002").containsEntry("reason", "밤사이 역풍"));
+    assertThat(drops).singleElement().satisfies(d -> assertThat(d).containsEntry("ticker", "000002").containsEntry("reason", "밤사이 관련 업종의 급락으로 역풍"));
     assertThat(saved.diffJson()).containsEntry("parentAdviceId", 900L).containsKey("triggers");
     assertThat(saved.guard()).containsEntry("addOutsideCandidates", 1);
 
@@ -172,6 +173,8 @@ class MorningAdviseJobTest {
   @Test
   @DisplayName("룩어헤드: 현지일 = 오늘인 미국·섹터 행은 입력에서 빠진다 (us_date ≤ 오늘−1), β·σ 는 저녁 기준일로 추정")
   void noLookahead() {
+    when(morningChecks.findByAdvice(900L)).thenReturn(Optional.of(MorningCheckRow.builder().adviceId(900L)
+        .usDate(base).gapKosdaq(0.09).verdict(MorningVerdict.CAUTION).build()));
     job(at0740).execute(execution());
 
     ArgumentCaptor<String> payload = ArgumentCaptor.forClass(String.class);
@@ -182,6 +185,7 @@ class MorningAdviseJobTest {
     @SuppressWarnings("unchecked")
     Map<String, Object> us = (Map<String, Object>) overnight.get("us");
     assertThat(us).containsOnlyKeys("SPX");
+    assertThat(overnight).doesNotContainKey("morningCheck");
     assertThat(payload.getValue()).as("오늘 현지일 섹터 행(XBI)·오늘 현지일 COMP r1(0.09) 은 없다").doesNotContain("XBI").doesNotContain("0.09");
     assertThat(overnight).containsEntry("usDate", base.toString()).containsKey("fx");
     @SuppressWarnings("unchecked")
@@ -210,7 +214,7 @@ class MorningAdviseJobTest {
   void triggersRecorded() {
     when(links.overnight(anyList(), eq(today))).thenReturn(Map.of("SPX", new GlobalLinkService.Overnight("SPX", base, -0.03)));
     when(links.sectorMoves(today)).thenReturn(List.of(new GlobalLinkService.SectorMove("SOXX", "SEMICON", base, -0.06, 0.02)));
-    when(morningChecks.findByAdvice(900L)).thenReturn(Optional.of(MorningCheckRow.builder().adviceId(900L).verdict(MorningVerdict.CAUTION).build()));
+    when(morningChecks.findByAdvice(900L)).thenReturn(Optional.of(MorningCheckRow.builder().adviceId(900L).usDate(base).verdict(MorningVerdict.CAUTION).build()));
 
     MorningAdviseJob.Overnight o = job(at0740).overnight(today, evening);
 
@@ -266,7 +270,7 @@ class MorningAdviseJobTest {
   void eveningAbstainStillRejudges() {
     when(adviceWriter.picks(900L)).thenReturn(List.of());
     when(judge.call(anyString(), anyString(), anyString(), eq(MorningAdviceResponse.class))).thenReturn(callResult(new MorningAdviceResponse(
-        List.of(), List.of(new MorningAdviceResponse.Addition("000004", null, "0.60", "근거", "리스크", "SOX 강세")), "밤사이 반도체 강세로 1종목 추가")));
+        List.of(), List.of(new MorningAdviceResponse.Addition("000004", null, "0.60", "기관 매수와 업종 상승으로 실적 개선이 기대됩니다.", "업종 급락 시 동반 하락 위험", "SOX 강세로 반도체 수혜")), "밤사이 반도체 강세로 관련 업종에서 1종목 추가")));
     AdvisorExecution execution = execution();
     job(at0740).execute(execution);
 
@@ -288,8 +292,8 @@ class MorningAdviseJobTest {
   @DisplayName("morning-v2: 전부 DROP 한 0픽 아침도 저장·발행한다 — 픽 0행, DROP 은 diff_json 에, 발행 문구는 관망")
   void allDropIsSavedAndPublished() {
     when(judge.call(anyString(), anyString(), anyString(), eq(MorningAdviceResponse.class))).thenReturn(callResult(new MorningAdviceResponse(
-        List.of(new MorningAdviceResponse.Decision("000001", "DROP", "a"), new MorningAdviceResponse.Decision("000002", "DROP", "b"),
-            new MorningAdviceResponse.Decision("000003", "DROP", "c")), List.of(), "밤사이 급락으로 전부 제외")));
+        List.of(new MorningAdviceResponse.Decision("000001", "DROP", "관련 업종의 급락으로 제외"), new MorningAdviceResponse.Decision("000002", "DROP", "관련 업종의 급락으로 제외"),
+            new MorningAdviceResponse.Decision("000003", "DROP", "관련 업종의 급락으로 제외")), List.of(), "밤사이 관련 업종 급락으로 모든 종목을 제외합니다.")));
     AdvisorExecution execution = execution();
     job(at0740).execute(execution);
 
@@ -304,6 +308,123 @@ class MorningAdviseJobTest {
     verify(notifier).publish(message.capture());
     assertThat(message.getValue().getFallbackText()).endsWith(kr.hvy.blog.modules.advisor.application.slack.DailyAdviceMessage.ABSTAIN_TEXT);
     verify(adviceWriter).markPublished(eq(901L), any());
+  }
+
+  @Test
+  @DisplayName("현대위아 선정 근거가 비면 재판정과 아침 채점을 생략한다")
+  void emptyEveningPick() {
+    when(adviceWriter.picks(900L)).thenReturn(List.of(pick("011210", 1, 0.60).toBuilder().thesis("").riskNote(null).build()));
+    AdvisorExecution run = execution();
+    job(at0740).execute(run);
+    assertThat(run.skipReason()).contains("선정 근거 011210", "위험 요인 011210");
+    verify(notifier).morningNotice(contains("아침 채점 제외"));
+    verify(notifier).alert(contains("011210"), eq(false));
+    verify(judge, never()).call(anyString(), anyString(), anyString(), any());
+    verify(adviceWriter, never()).insertHeader(any());
+  }
+
+  @Test
+  @DisplayName("모델 오류로 강제 관망한 날은 ADD를 허용하지 않는다")
+  void forcedAbstention() {
+    when(adviceWriter.picks(900L)).thenReturn(List.of());
+    when(adviceWriter.findLatest(AdviceKind.DAILY, AdviceVariant.LIVE, today.minusDays(1)))
+        .thenReturn(Optional.of(evening.toBuilder().guard(Map.of("incomplete", Map.of())).build()));
+    AdvisorExecution run = execution();
+    job(at0740).execute(run);
+    assertThat(run.skipReason()).contains("관망");
+    verify(judge, never()).call(anyString(), anyString(), anyString(), any());
+  }
+
+  @Test
+  @DisplayName("주 지수가 오래되거나 수익률이 없으면 환율과 섹터만으로 호출하지 않는다")
+  void noFreshPrimary() {
+    when(links.overnight(anyList(), eq(today))).thenReturn(Map.of(
+        "SPX", new GlobalLinkService.Overnight("SPX", base.minusDays(1), 0.02),
+        "COMP", new GlobalLinkService.Overnight("COMP", base, null),
+        "FX@KRW", new GlobalLinkService.Overnight("FX@KRW", base, 0.03)));
+    AdvisorExecution run = execution();
+    job(at0740).execute(run);
+    assertThat(run.isSkipped()).isTrue();
+    verify(notifier).morningNotice(contains("신규 미국"));
+    verify(notifier, never()).alert(anyString(), anyBoolean());
+    verify(judge, never()).call(anyString(), anyString(), anyString(), any());
+    verify(adviceWriter, never()).insertHeader(any());
+  }
+
+  @Test
+  @DisplayName("결정 누락은 자동 KEEP 발행 없이 한 번만 재요청하고 계속 누락되면 PARTIAL")
+  void missingDecisionTwice() {
+    when(judge.call(anyString(), anyString(), anyString(), eq(MorningAdviceResponse.class)))
+        .thenReturn(callResult(new MorningAdviceResponse(List.of(), List.of(), "모든 종목에 대해 밤사이 시장 변동을 점검했습니다.")));
+    AdvisorExecution run = execution();
+    job(at0740).execute(run);
+    assertThat(run.llmCalls()).isEqualTo(2);
+    assertThat(run.decideStatus().name()).isEqualTo("PARTIAL");
+    assertThat(run.metadata("validation2")).isEqualTo(List.of("missingDecision"));
+    verify(notifier).morningNotice(contains("재요청"));
+    verify(adviceWriter, never()).insertHeader(any());
+    verify(promptInputs).upsert(any());
+    verify(notifier, never()).publish(any());
+  }
+
+  @Test
+  @DisplayName("아침 총평 누락 후 재요청 성공 시 최종 결과만 저장한다")
+  void retrySucceeds() {
+    when(adviceWriter.picks(900L)).thenReturn(List.of());
+    when(judge.call(anyString(), anyString(), anyString(), eq(MorningAdviceResponse.class)))
+        .thenReturn(callResult(new MorningAdviceResponse(List.of(), List.of(), "")))
+        .thenReturn(callResult(new MorningAdviceResponse(List.of(), List.of(), "저녁 관망 판단을 바꿀 만한 새로운 신호가 없습니다.")));
+    AdvisorExecution run = execution();
+    job(at0740).execute(run);
+    assertThat(run.llmCalls()).isEqualTo(2);
+    assertThat(run.decideStatus().name()).isEqualTo("SUCCESS");
+    verify(adviceWriter).insertHeader(any());
+    verify(promptInputs).upsert(any());
+    verify(notifier).publish(any());
+  }
+
+  @Test
+  @DisplayName("Slack의 예상 갭 비교값은 설정에 따라 갭 또는 종가 표준편차를 표시한다")
+  void sigmaBasis() {
+    MorningAdviseJob job = job(at0740);
+    assertThat(MorningAdviseJob.overnightLines(job.overnight(today, evening))).anyMatch(l -> l.contains("갭 σ 1.00%"));
+    properties.getMorning().setSigmaBasis(AdvisorProperties.Morning.SigmaBasis.CLOSE);
+    assertThat(MorningAdviseJob.overnightLines(job.overnight(today, evening))).anyMatch(l -> l.contains("종가 σ 2.00%"));
+  }
+
+  @Test
+  @DisplayName("보정 요청 자체가 실패하면 최초 원문만 보존하고 추천은 발행하지 않는다")
+  void retryThrows() {
+    when(judge.call(anyString(), anyString(), anyString(), eq(MorningAdviceResponse.class)))
+        .thenReturn(callResult(new MorningAdviceResponse(List.of(), List.of(), "")))
+        .thenThrow(new IllegalStateException("재요청 실패"));
+    AdvisorExecution run = execution();
+    job(at0740).execute(run);
+    assertThat(run.decideStatus().name()).isEqualTo("PARTIAL");
+    assertThat(run.metadata("judgeAttempts")).isEqualTo(2);
+    verify(promptInputs).upsert(any());
+    verify(adviceWriter, never()).insertHeader(any());
+    verify(notifier, never()).publish(any());
+  }
+
+  @Test
+  @DisplayName("첫 응답 직후 08:50이면 재호출 없이 스냅샷만 보존한다")
+  @SuppressWarnings("unchecked")
+  void deadlineWhileJudging() {
+    Clock clock = mock(Clock.class);
+    when(clock.getZone()).thenReturn(ZoneOffset.UTC);
+    when(clock.instant()).thenReturn(at0740, at0740, Instant.parse("2026-09-24T23:50:00Z"));
+    ObjectProvider<Clock> provider = mock(ObjectProvider.class);
+    when(provider.getIfAvailable(any())).thenReturn(clock);
+    when(judge.call(anyString(), anyString(), anyString(), eq(MorningAdviceResponse.class)))
+        .thenReturn(callResult(new MorningAdviceResponse(List.of(), List.of(), "")));
+    AdvisorExecution run = execution();
+    new MorningAdviseJob(properties, calendar, adviceWriter, promptInputs, morningChecks, links, new PromptResources(), judge, notifier,
+        provider, tx).execute(run);
+    assertThat(run.skipReason()).contains("08:50");
+    assertThat(run.llmCalls()).isEqualTo(1);
+    verify(promptInputs).upsert(any());
+    verify(adviceWriter, never()).insertHeader(any());
   }
 
   private MorningAdviseJob job(Instant now) {
@@ -323,7 +444,7 @@ class MorningAdviseJobTest {
   }
 
   private static PickRow pick(String ticker, int rank, double conviction) {
-    return PickRow.builder().ticker(ticker).pickRank(rank).direction(PickDirection.LONG).conviction(conviction).thesis("t").riskNote("r")
+    return PickRow.builder().ticker(ticker).pickRank(rank).direction(PickDirection.LONG).conviction(conviction).thesis("기관 매수와 업종 상승으로 실적 개선이 기대됩니다.").riskNote("업종 급락 시 동반 하락 위험")
         .cited(List.of()).citedNews(List.of()).build();
   }
 

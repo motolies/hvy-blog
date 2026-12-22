@@ -39,6 +39,7 @@ class MorningAdviceMessageTest {
         List.of("제외", "종목000002", "000002", "0.70"),
         List.of("추가", "종목000005", "000005", "0.60"));
     assertThat(tables.getFirst().getColumnSettings().getLast().align()).isEqualTo("right");
+    assertThat(texts(blocks)).anyMatch(t -> t.contains("아침 사유: 사유") && t.contains("저녁 선정 근거: 기관 수급 강세"));
     assertThat(texts(blocks)).noneMatch(t -> t.contains("```")).noneMatch(t -> t.contains(DailyAdviceMessage.ABSTAIN_TEXT));
     assertThat(message.getFallbackText()).isEqualTo("2026-09-24 판단 아침 재판정: 유지 2 · 제외 1 · 추가 1");
   }
@@ -65,7 +66,7 @@ class MorningAdviceMessageTest {
   }
 
   private static PickRow pick(String ticker, PickDirection direction, double conviction, PickAction action) {
-    return PickRow.builder().ticker(ticker).pickRank(1).direction(direction).conviction(conviction).action(action).actionReason("사유").build();
+    return PickRow.builder().ticker(ticker).pickRank(1).direction(direction).conviction(conviction).action(action).actionReason("사유").thesis("기관 수급 강세").build();
   }
 
   private static List<String> texts(List<LayoutBlock> blocks) {

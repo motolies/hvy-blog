@@ -48,6 +48,7 @@ public class PromptResources {
   /** note-v1 (2026-09-21): 12:00 장중 점검의 픽별 회고(오답노트) 시스템 프롬프트 — assist 모델, 티커 없는 일반화 가설 */
   public static final String NOTE_VERSION = "note-v1";
   /**
+   * morning-v4: 선정 근거와 조치 사유의 길이 하한, 설정된 변동성 기준과 누락 심볼을 반영한다.
    * morning-v3 (2026-10-16, MCP 2차 점검): 평소 범위 판정을 |gapEst| &lt; sigmaGap(밤사이 갭 σ, 07:30 점검 임계와 같은 기준)으로 바꿨다 — v2 는 sigma1d(종가 σ ≈ 갭 σ 의 2배)
    * 기준이라 8거래일 동안 픽 변경이 0건(KEEP 1.0)이었다. "전부 KEEP 이 정답" 문구를 "픽별로 thesis·risk 를 확인, KEEP 은 기본값" 으로, usClosed 를
    * "저녁 기준일 날짜의 미국 세션 없음(휴장·결측)" 으로 명확히 했다. payload 키·출력 스키마는 v2 그대로.
@@ -56,7 +57,7 @@ public class PromptResources {
    * morning-v1 (2026-09-25, M4): 07:40 아침 재판정 — 저녁 입력 스냅샷·저녁 픽·밤사이(미국 r1·β 갭·환율·섹터 연동 심볼·07:30 점검) 를 보고 저녁 픽마다 KEEP/DROP,
    * 저녁 후보 안에서만 ADD. 판단 모델(judge)을 쓰고 advice-v7 과 버전을 따로 센다
    */
-  public static final String MORNING_VERSION = "morning-v3";
+  public static final String MORNING_VERSION = "morning-v4";
   /**
    * advice-h20-v4 (2026-10-16, MCP 2차 점검): advice-v11 과 같은 변경 — theme strength 동일가중(rsEq20/rsEq60) 기준·열 추가, rsIdx·weights 0·업종 대분류 설명.
    * advice-h20-v3 (2026-10-16): advice-v10 과 같은 변경 — market.flow·sectors.frgn5 억원 정수, 입력 설명 갱신. 나머지는 h20-v2 그대로.
@@ -104,7 +105,7 @@ public class PromptResources {
     this.chatSha256 = sha256(chatSystem);
     this.noteSystem = load(BASE + "intraday-note-system-v1.md");
     this.noteSha256 = sha256(noteSystem);
-    this.morningSystem = load(BASE + "advice-morning-v3.md");
+    this.morningSystem = load(BASE + "advice-morning-v4.md");
     this.morningSha256 = sha256(morningSystem);
     this.h20System = load(BASE + "advice-h20-v4.md");
     this.h20Sha256 = sha256(h20System);

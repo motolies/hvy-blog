@@ -158,7 +158,7 @@ public class MorningCheckJob implements AdvisorJob {
     execution.putMetadata("gapKospi", checks.get("0001").gapEst());
     execution.putMetadata("gapKosdaq", checks.get("1001").gapEst());
 
-    String usLine = (usClosed ? String.format("미국 %s 마감(기준일 휴장·새 정보 없음)", usDate) : "미국 " + usDate + " 마감") + ": "
+    String usLine = (usClosed ? String.format("미국 %s 마감(신규 세션 미확인)", usDate) : "미국 " + usDate + " 마감") + ": "
         + (usParts.isEmpty() ? "-" : String.join(" · ", usParts));
     MorningCheckMessage message = MorningCheckMessage.builder().baseDate(advice.baseDate().toString()).usLine(usLine).indexLines(indexLines)
         .verdict(overall).comment(comment).runId(execution.runId()).adviceId(advice.adviceId()).build();
@@ -210,15 +210,17 @@ public class MorningCheckJob implements AdvisorJob {
    */
   static String comment(MorningVerdict overall, boolean usClosed, Map<String, IndexCheck> checks) {
     if (usClosed) {
-      return "기준일에 미국이 휴장이라 밤사이 새 정보가 없다. 판단 유지.";
+      return "신규 미국 세션을 확인하지 못했습니다.";
     }
     return switch (overall) {
-      case HOLD -> "밤사이 미국 움직임이 임계 안. 어제 판단대로 진입.";
-      case REINFORCE -> "밤사이 미국이 어제 방향을 지지. 시가 갭을 확인하되 판단 유지.";
+      case HOLD -> checks.values().stream().anyMatch(c -> c.gapEst() == null)
+          ? "일부 예상 갭을 계산할 수 없습니다. 확인된 임계 초과는 없습니다."
+          : "예상 갭이 평소 변동 범위 안에 있습니다.";
+      case REINFORCE -> "예상 갭이 저녁 지수 전망과 같은 방향입니다.";
       case CAUTION -> {
         List<String> against = new ArrayList<>();
         checks.values().stream().filter(c -> c.verdict() == MorningVerdict.CAUTION).forEach(c -> against.add("0001".equals(c.indexCode()) ? "KOSPI" : "KOSDAQ"));
-        yield "밤사이 미국이 어제 방향과 어긋남(" + String.join("·", against) + ") — 역풍 갭. 시가 확인 후 진입, 픽은 채점 그대로 둔다.";
+        yield String.join("·", against) + " 예상 갭이 임계에 도달했고 저녁 방향 전망과 일치하지 않습니다.";
       }
     };
   }

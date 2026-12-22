@@ -86,10 +86,10 @@ public class MorningAdviceMessage implements SlackMessage {
       blocks.add(table());
     }
     for (PickRow p : safe(kept)) {
-      blocks.add(section(s -> s.text(markdownText(reasonLine("유지", p.ticker(), p.actionReason())))));
+      blocks.add(section(s -> s.text(markdownText(reviewLine("유지", p, p.actionReason())))));
     }
     for (MorningAdviceGuard.Drop d : safe(drops)) {
-      blocks.add(section(s -> s.text(markdownText(reasonLine("제외", d.evening().ticker(), d.reason())))));
+      blocks.add(section(s -> s.text(markdownText(reviewLine("제외", d.evening(), d.reason())))));
     }
     for (PickRow p : safe(added)) {
       String text = reasonLine("추가", p.ticker(), p.actionReason())
@@ -139,6 +139,12 @@ public class MorningAdviceMessage implements SlackMessage {
   private List<String> row(PickAction action, PickRow p) {
     String label = action.getDesc() + (p.direction() == PickDirection.AVOID ? "(회피)" : "");
     return List.of(label, names(p.ticker()), p.ticker(), String.format("%.2f", p.conviction()));
+  }
+
+  /** 선정 당시의 근거와 밤사이 검토 결과를 구분한다. */
+  private String reviewLine(String label, PickRow pick, String reason) {
+    return reasonLine(label, pick.ticker(), "아침 사유: " + reason)
+        + (pick.thesis() == null ? "" : "\n" + DailyAdviceMessage.quoted("저녁 선정 근거: " + pick.thesis()));
   }
 
   private String reasonLine(String label, String ticker, String reason) {

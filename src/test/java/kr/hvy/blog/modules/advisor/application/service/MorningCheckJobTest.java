@@ -73,6 +73,14 @@ class MorningCheckJobTest {
   }
 
   @Test
+  @DisplayName("시장 점검 문구에는 진입 지시를 넣지 않는다")
+  void marketOnly() {
+    for (MorningVerdict verdict : MorningVerdict.values()) {
+      assertThat(MorningCheckJob.comment(verdict, false, Map.of())).doesNotContain("진입", "판단 유지");
+    }
+  }
+
+  @Test
   @DisplayName("KOSPI 예상 갭 +1.2% ≥ 임계 1% 이고 어제 ▲ → 강화, KOSDAQ 예상 갭 +0.8% < 임계 → 유지, 전체 판정은 강화")
   void reinforceAndHold() {
     AdvisorExecution execution = execution();

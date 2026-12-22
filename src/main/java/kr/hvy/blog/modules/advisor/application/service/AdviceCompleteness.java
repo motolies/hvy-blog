@@ -34,14 +34,53 @@ public final class AdviceCompleteness {
    * 사유 형식: "summary", "rationale", "thesis:{ticker}", "risk:{ticker}". null 은 0자로 본다.
    */
   public static List<String> reasons(AdviceGuard.Result result) {
+    return reasons(result.summary(), result.rationale(), result.picks());
+  }
+
+  /** 저녁 저장 전과 다음 날 조회 후에 같은 기준을 적용한다. */
+  static List<String> reasons(String summary, String rationale, List<PickRow> picks) {
+    List<String> reasons = new ArrayList<>();
+    if (length(summary) < SUMMARY_MIN) {
+      reasons.add("summary");
+    }
+    if (length(rationale) < RATIONALE_MIN) {
+      reasons.add("rationale");
+    }
+    checkPicks(picks, reasons);
+    return reasons;
+  }
+
+  /** 결정 누락을 보완한 임시 KEEP도 발행 대상에서 차단한다. */
+  static List<String> morningReasons(MorningAdviceGuard.Result result) {
     List<String> reasons = new ArrayList<>();
     if (length(result.summary()) < SUMMARY_MIN) {
       reasons.add("summary");
     }
-    if (length(result.rationale()) < RATIONALE_MIN) {
-      reasons.add("rationale");
+    for (String key : List.of("missingDecision", "duplicateDecision", "unknownDecision", "badAction")) {
+      if (result.stats().containsKey(key)) {
+        reasons.add(key);
+      }
     }
+    checkPicks(result.added(), reasons);
     for (PickRow pick : result.picks()) {
+      checkReason(pick.ticker(), pick.actionReason(), reasons);
+    }
+    for (MorningAdviceGuard.Drop drop : result.drops()) {
+      checkReason(drop.evening().ticker(), drop.reason(), reasons);
+    }
+    return reasons;
+  }
+
+  /** 조치 사유의 최소 길이를 검사한다. */
+  private static void checkReason(String ticker, String reason, List<String> reasons) {
+    if (length(reason) < 10) {
+      reasons.add("reason:" + ticker);
+    }
+  }
+
+  /** 저녁 추천과 아침 추가에 공통으로 적용한다. */
+  private static void checkPicks(List<PickRow> picks, List<String> reasons) {
+    for (PickRow pick : picks) {
       if (length(pick.thesis()) < THESIS_MIN) {
         reasons.add("thesis:" + pick.ticker());
       }
@@ -49,7 +88,6 @@ public final class AdviceCompleteness {
         reasons.add("risk:" + pick.ticker());
       }
     }
-    return reasons;
   }
 
   /**

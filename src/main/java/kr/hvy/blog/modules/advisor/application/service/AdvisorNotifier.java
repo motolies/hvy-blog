@@ -90,6 +90,11 @@ public class AdvisorNotifier {
     }
   }
 
+  /** 추천 결과와 분리해 재판정이 없었던 이유만 안내한다. */
+  public boolean morningNotice(String text) {
+    return sendText(SlackChannel.ADVISOR, text, false);
+  }
+
   /**
    * 텍스트 알림을 보낸다. Slack 이 받았는지를 돌려주되 예외는 던지지 않는다(빈이 없으면 WARN 로그만).
    */

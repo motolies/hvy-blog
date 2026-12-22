@@ -40,14 +40,14 @@ public class GdeltProperties {
   /** 헤드라인 수집 창(시간). advisor 판단 창(36h)과 같게 */
   private int windowHours = 36;
 
-  /** 호출 사이 최소 간격(ms). GDELT 는 5초 미만이면 429 */
+  /** 직전 응답 수신 뒤 최소 간격(ms). GDELT 는 5초 미만이면 429. 응답이 12~20초 걸려 요청 시작 기준으로는 간격이 0이 됐다(2026-12-22) */
   private long minIntervalMs = 6_000L;
 
-  /** 429 재시도 횟수 */
-  private int maxRetries = 3;
+  /** 429 재시도 횟수. 거절이 이어질 때는 재시도가 거절만 쌓아 3 → 1 로 줄였다(2026-12-22) */
+  private int maxRetries = 1;
 
-  /** 429 뒤 대기(ms) */
-  private long retryBackoffMs = 30_000L;
+  /** 429 뒤 대기(ms). 30초 간격 재시도는 거절만 쌓아 120초로 늘렸다(2026-12-22) */
+  private long retryBackoffMs = 120_000L;
 
   /** User-Agent (GDELT 가 대량 사용자 식별에 쓴다) */
   private String userAgent = "hvy-blog-advisor/1.0";

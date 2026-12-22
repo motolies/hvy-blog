@@ -11,17 +11,22 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntUnaryOperator;
 import kr.hvy.blog.modules.stock.client.GdeltProperties;
 import kr.hvy.blog.modules.stock.client.KisJson;
 import kr.hvy.blog.modules.stock.client.gdelt.dto.GdeltArticleListResponse;
 import kr.hvy.blog.modules.stock.client.gdelt.dto.GdeltTimelineResponse;
+import kr.hvy.blog.modules.stock.domain.model.EventTheme;
 import kr.hvy.blog.modules.stock.domain.model.EventTimelinePoint;
 import kr.hvy.blog.modules.stock.domain.model.FeedArticle;
 import kr.hvy.common.infrastructure.client.config.RestClientConfigurer;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.web.client.HttpStatusCodeException;
 import org.springframework.web.client.RestClient;
 
@@ -85,6 +90,15 @@ class GdeltDocAdapterTest {
         .contains("%22North%20Korea%22").contains("sourcelang%3Aenglish");
     assertThat(GdeltDocAdapter.seen("20260918T233000Z")).isEqualTo(Instant.parse("2026-09-18T23:30:00Z"));
     assertThat(GdeltDocAdapter.seen("2026-09-18")).isNull();
+  }
+
+  @Test
+  @DisplayName("테마 쿼리: 따옴표·괄호·콜론이 든 쿼리도 코드·표시명·쿼리 3개로만 나눈다")
+  void themeQueries() {
+    assertThat(EventTheme.parse("KR_GEO_KO:한반도·북한(국내):(\"North Korea\" OR missile OR provocation) sourcelang:korean"))
+        .isEqualTo(new EventTheme("KR_GEO_KO", "한반도·북한(국내)", "(\"North Korea\" OR missile OR provocation) sourcelang:korean"));
+    assertThat(EventTheme.parse("SEMI_REG:반도체 규제:semiconductor (sanction OR \"export control\" OR chip) sourcelang:english"))
+        .isEqualTo(new EventTheme("SEMI_REG", "반도체 규제", "semiconductor (sanction OR \"export control\" OR chip) sourcelang:english"));
   }
 
   /** 스로틀 0ms 로 MockRestServiceServer 에 묶은 어댑터 */
@@ -175,10 +189,67 @@ class GdeltDocAdapterTest {
     }
   }
 
+  @ParameterizedTest(name = "첫 응답 {0}")
+  @ValueSource(ints = {200, 500})
+  @DisplayName("최소 간격은 직전 응답이 끝난 때부터 잰다(느린 응답이 간격을 깎지 않고, 실패로 끝난 호출도 같다)")
+  void minIntervalStartsWhenPreviousCallEnds(int firstStatus) throws IOException {
+    long delayMs = 300L;
+    long minIntervalMs = 400L;
+    List<Long> arrivedAt = new CopyOnWriteArrayList<>();
+    List<Long> sentAt = new CopyOnWriteArrayList<>();
+    HttpServer server = startServer(new AtomicInteger(), hit -> {
+      arrivedAt.add(System.nanoTime());
+      if (hit > 1) {
+        return 200;
+      }
+      pause(delayMs);
+      return firstStatus;
+    }, () -> sentAt.add(System.nanoTime()));
+    try {
+      GdeltProperties properties = stubProperties(server);
+      properties.setMinIntervalMs(minIntervalMs);
+      GdeltDocAdapter adapter = operationalAdapter(properties);
+
+      if (firstStatus == 200) {
+        adapter.fetchArticles(THEME, FROM, UNTIL, 10);
+      } else {
+        assertThatThrownBy(() -> adapter.fetchArticles(THEME, FROM, UNTIL, 10)).isInstanceOf(HttpStatusCodeException.class);
+      }
+      adapter.fetchArticles(THEME, FROM, UNTIL, 10);
+
+      assertThat(arrivedAt).hasSize(2);
+      assertThat(TimeUnit.NANOSECONDS.toMillis(arrivedAt.get(1) - sentAt.getFirst())).as("첫 응답 송신 완료 → 두 번째 요청 도착(ms)")
+          .isGreaterThanOrEqualTo(minIntervalMs - 50L);
+    } finally {
+      server.stop(0);
+    }
+  }
+
   /**
-   * 127.0.0.1 임의 포트의 GDELT 스텁. 몇 번째 호출인지(1부터)로 응답 상태를 정한다. 200 은 빈 기사 목록, 그 외는 GDELT 의 제한 안내 문구를 준다.
+   * 스텁 응답을 늦추는 대기.
+   */
+  private static void pause(long ms) {
+    try {
+      Thread.sleep(ms);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException(e);
+    }
+  }
+
+  /**
+   * 응답 송신 뒤 할 일이 없는 스텁.
    */
   private static HttpServer startServer(AtomicInteger hits, IntUnaryOperator statusByHit) throws IOException {
+    return startServer(hits, statusByHit, () -> {
+    });
+  }
+
+  /**
+   * 127.0.0.1 임의 포트의 GDELT 스텁. 몇 번째 호출인지(1부터)로 응답 상태를 정한다. 200 은 빈 기사 목록, 그 외는 GDELT 의 제한 안내 문구를 준다.
+   * 응답을 다 보낸 뒤 afterSent 를 부른다. 요청은 서버 스레드 하나가 차례로 처리한다.
+   */
+  private static HttpServer startServer(AtomicInteger hits, IntUnaryOperator statusByHit, Runnable afterSent) throws IOException {
     HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0);
     server.createContext("/doc", exchange -> {
       int status = statusByHit.applyAsInt(hits.incrementAndGet());
@@ -189,6 +260,7 @@ class GdeltDocAdapterTest {
       try (OutputStream out = exchange.getResponseBody()) {
         out.write(body);
       }
+      afterSent.run();
     });
     server.start();
     return server;

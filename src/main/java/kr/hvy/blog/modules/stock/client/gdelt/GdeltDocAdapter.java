@@ -38,8 +38,9 @@ import org.springframework.web.client.RestClient;
 import tools.jackson.core.JacksonException;
 
 /**
- * GDELT DOC 2.0 API 어댑터. 호출 사이 최소 간격(기본 6초)을 강제하고 429 는 백오프 뒤 재시도한다 — 2026-09-20 실측에서 연속 호출은 즉시
+ * GDELT DOC 2.0 API 어댑터. 직전 호출이 끝난 뒤 최소 간격(기본 6초)을 강제하고 429 는 백오프 뒤 재시도한다 — 2026-09-20 실측에서 연속 호출은 즉시
  * "limit requests to one every 5 seconds" 429 를 받았다. 200 인데 JSON 이 아닌 본문·응답 타임아웃은 1회만 다시 시도한다(2026-12).
+ * 간격은 응답 수신(또는 예외 발생) 시각부터 잰다 — 응답이 12~20초 걸려 요청 시작 기준으로는 간격이 0이 됐다(2026-12-22 운영 로그).
  * 공통 RestClient 헬퍼의 기본 상태 처리기는 로그만 찍고 예외를 던지지 않으므로 요청별 onStatus 로 직접 예외로 바꾼다(2026-12-22).
  * 쿼리는 미리 퍼센트 인코딩해 {@link URI} 로 넘긴다(RestClient 가 다시 인코딩하지 않게).
  * 한 스레드(스케줄러)만 부르므로 스로틀은 단순 모니터로 충분하다.
@@ -54,7 +55,7 @@ public class GdeltDocAdapter implements EventFeedPort {
   private final RestClient restClient;
   private final GdeltProperties properties;
   private final Object throttle = new Object();
-  private long lastCallAtMs = 0L;
+  private long lastCallEndedAtMs = 0L;
 
   public GdeltDocAdapter(@Qualifier("gdeltRestClient") RestClient restClient, GdeltProperties properties) {
     this.restClient = restClient;
@@ -161,11 +162,7 @@ public class GdeltDocAdapter implements EventFeedPort {
     while (true) {
       awaitSlot();
       try {
-        return restClient.get().uri(URI.create(url)).header("User-Agent", properties.getUserAgent()).retrieve()
-            .onStatus(HttpStatusCode::isError, (request, response) -> {
-              throw toStatusException(response);
-            })
-            .body(String.class);
+        return send(url);
       } catch (HttpStatusCodeException e) {
         if (e.getStatusCode().value() == HttpStatus.TOO_MANY_REQUESTS.value() && attempt < properties.getMaxRetries()) {
           attempt++;
@@ -174,6 +171,23 @@ public class GdeltDocAdapter implements EventFeedPort {
           continue;
         }
         throw e;
+      }
+    }
+  }
+
+  /**
+   * HTTP 요청 1회. 성공·실패 어느 쪽으로 끝나든 종료 시각을 남겨 다음 호출의 최소 간격 기준으로 삼는다(429 백오프 대기는 포함하지 않는다).
+   */
+  private String send(String url) {
+    try {
+      return restClient.get().uri(URI.create(url)).header("User-Agent", properties.getUserAgent()).retrieve()
+          .onStatus(HttpStatusCode::isError, (request, response) -> {
+            throw toStatusException(response);
+          })
+          .body(String.class);
+    } finally {
+      synchronized (throttle) {
+        lastCallEndedAtMs = System.currentTimeMillis();
       }
     }
   }
@@ -197,15 +211,14 @@ public class GdeltDocAdapter implements EventFeedPort {
   }
 
   /**
-   * 직전 호출로부터 최소 간격이 지날 때까지 기다린다.
+   * 직전 호출이 끝난 시각부터 최소 간격이 지날 때까지 기다린다. 종료 시각 기록은 {@link #send} 가 한다.
    */
   private void awaitSlot() {
     synchronized (throttle) {
-      long wait = lastCallAtMs + properties.getMinIntervalMs() - System.currentTimeMillis();
+      long wait = lastCallEndedAtMs + properties.getMinIntervalMs() - System.currentTimeMillis();
       if (wait > 0) {
         sleep(wait);
       }
-      lastCallAtMs = System.currentTimeMillis();
     }
   }
 

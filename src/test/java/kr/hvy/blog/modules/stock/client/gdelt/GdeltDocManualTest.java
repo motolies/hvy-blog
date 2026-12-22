@@ -27,8 +27,9 @@ import org.springframework.core.io.ClassPathResource;
 /**
  * GDELT DOC 2.0 실측 (네트워크 필요, 키 불필요). 2026-09-20 첫 실측에서 timelinetone 은 7일 창에 <b>시간 단위</b> 버킷으로 왔고,
  * 연속 호출은 429("one every 5 seconds") 를 냈으며 60초 간격에서도 429 가 섞였다. 확인할 것: ① 30일 창의 버킷 해상도(일/시간) ② volraw 의 norm 필드
- * ③ artlist 필드명·건수(빈 응답 {} 이면 창을 넓혀 본다) ④ 429 빈도 — 어댑터 스로틀(6초)·백오프(30초×3)로 충분한지.
+ * ③ artlist 필드명·건수(빈 응답 {} 이면 창을 넓혀 본다) ④ 429 빈도 — 어댑터 스로틀(응답 수신 뒤 6초)·백오프(120초×1, 2026-12-22 이전 30초×3)로 충분한지.
  * 당시 이 테스트는 RestClient.create() 라 HttpClient 가 429 를 1초 뒤 자동 재전송했다(5초 규칙 위반) — 2026-12-22 운영 구성 클라이언트로 교체.
+ * 2026-12-22: 운영 서버와 같은 공인 IP 에서 돌리면 운영 잡과 레이트 리밋을 나눠 쓴다 — 운영 NEWS 잡이 도는 동안 실행 금지.
  * <pre>
  * GDELT_PROBE=true ./gradlew test --tests "kr.hvy.blog.modules.stock.client.gdelt.GdeltDocManualTest" -i
  * </pre>

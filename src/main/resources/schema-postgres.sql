@@ -2014,7 +2014,7 @@ COMMENT ON COLUMN tb_advisor_advice.advice_id          IS '판단 식별자';
 COMMENT ON COLUMN tb_advisor_advice.run_id             IS '생성한 run';
 COMMENT ON COLUMN tb_advisor_advice.base_date          IS '판단 기준 거래일 (특징은 이 날짜 이하만 사용)';
 COMMENT ON COLUMN tb_advisor_advice.advice_kind        IS '판단 종류: DAILY 19:30 일일 | MORNING 07:40 아침 재판정(저녁과 같은 base_date·창) | H20 | H60 | H180 | ADHOC 채팅 수시 판단 (AdviceKind)';
-COMMENT ON COLUMN tb_advisor_advice.variant            IS '변형: LIVE 발행본 | QUANT_TOPN 정량 top-N 섀도(LLM 없음) | QUANT_TOPN_BROAD 픽 유니버스 제한 없는 정량 섀도 | LLM_NOMEM 메모리 없는 LLM 섀도 | LLM_NONEWS 뉴스 없는 LLM 섀도 | LLM_TOOLS 도구를 쓰는 LLM 제외 판단 섀도(2026-12-21, 남긴 후보 = LONG 0.55 픽·뺀 후보 = diff_json.drop)';
+COMMENT ON COLUMN tb_advisor_advice.variant            IS '변형: LIVE 발행본 | QUANT_TOPN 정량 top-N 섀도(LLM 없음) | QUANT_TOPN_BROAD 픽 유니버스 제한 없는 정량 섀도 | LLM_NOMEM 메모리 없는 LLM 섀도 | LLM_NONEWS 뉴스 없는 LLM 섀도 | LLM_TOOLS 도구를 쓰는 LLM 제외 판단 섀도(2026-12-21, 남긴 후보 = LONG 0.55 픽·뺀 후보 = diff_json.drop) | LLM_AA advice-v11 재실행 A/A 섀도(2026-12-22, AA − LIVE = 표본 잡음) | LLM_V12 advice-v12 프롬프트 섀도(2026-12-22, V12 − AA = 문구 효과)';
 COMMENT ON COLUMN tb_advisor_advice.horizon_days       IS '결정 호라이즌(거래일): DAILY·MORNING·ADHOC 5, H20 20(M7), H60 60, H180 180 — ScoreJob 이 이 창으로 채점';
 COMMENT ON COLUMN tb_advisor_advice.regime_code        IS '시장 국면: RISK_ON | NEUTRAL | RISK_OFF';
 COMMENT ON COLUMN tb_advisor_advice.kospi_dir          IS 'KOSPI 5일 방향 예측: UP | NEUTRAL | DOWN';
@@ -2191,14 +2191,14 @@ CREATE TABLE IF NOT EXISTS tb_advisor_call_score
 
 COMMENT ON TABLE  tb_advisor_call_score              IS '국면(지수 방향)·주도 섹터·추세 지속·무효화 콜 채점';
 COMMENT ON COLUMN tb_advisor_call_score.advice_id    IS '판단 식별자';
-COMMENT ON COLUMN tb_advisor_call_score.subject_type IS 'INDEX (0001/1001 방향) | SECTOR (주도 섹터) | TREND (추세 지속 버킷, h=20) | TREND_INV (무효화 조기 신호, h=20)';
+COMMENT ON COLUMN tb_advisor_call_score.subject_type IS 'INDEX (0001/1001 방향) | SECTOR (주도 섹터) | TREND (추세 지속 버킷, h=20) | TREND_INV (무효화 조기 신호, h=20) | INDEX_OPEN (0001/1001 방향의 진입일 시가 → 청산일 종가 기준 병행 채점, 2026-12-22. INDEX 는 기준일 종가 → 청산일 종가) | MORNING (아침 점검 예상 갭 판정 vs 진입일 시가 갭, h=1)';
 COMMENT ON COLUMN tb_advisor_call_score.subject_code IS '지수 코드 또는 섹터 코드';
 COMMENT ON COLUMN tb_advisor_call_score.horizon_days IS '호라이즌 (INDEX·SECTOR 5 + 진단 1·20, TREND·TREND_INV 20)';
 COMMENT ON COLUMN tb_advisor_call_score.stage        IS 'PROVISIONAL | CONFIRMED';
 COMMENT ON COLUMN tb_advisor_call_score.status       IS 'SCORED | MISSING';
 COMMENT ON COLUMN tb_advisor_call_score.predicted    IS 'INDEX: UP|NEUTRAL|DOWN, SECTOR: LEAD, TREND: WITHIN_5D|ABOUT_20D|BEYOND_20D, TREND_INV: BELOW_MA20|BELOW_MA60|ABOVE_MA20|ABOVE_MA60';
 COMMENT ON COLUMN tb_advisor_call_score.p_up         IS 'INDEX 예측 신뢰도';
-COMMENT ON COLUMN tb_advisor_call_score.base_value   IS '기준일 종가 (close-to-close)';
+COMMENT ON COLUMN tb_advisor_call_score.base_value   IS '기준일 종가 (close-to-close). INDEX_OPEN 은 진입일 시가';
 COMMENT ON COLUMN tb_advisor_call_score.exit_value   IS '청산일 종가';
 COMMENT ON COLUMN tb_advisor_call_score.actual_ret   IS '실현 수익률 (지수 또는 섹터 지수)';
 COMMENT ON COLUMN tb_advisor_call_score.bench_ret    IS 'SECTOR: 같은 구간 시장 지수 수익률 (INDEX 는 NULL)';
@@ -2359,7 +2359,7 @@ CREATE TABLE IF NOT EXISTS tb_advisor_prompt_input
 
 COMMENT ON TABLE  tb_advisor_prompt_input                IS 'LLM 입력·출력 원문 스냅샷 (재현성). 보존 advisor.retention-days';
 COMMENT ON COLUMN tb_advisor_prompt_input.run_id         IS 'run';
-COMMENT ON COLUMN tb_advisor_prompt_input.variant        IS 'LIVE | LLM_NOMEM';
+COMMENT ON COLUMN tb_advisor_prompt_input.variant        IS 'LIVE | LLM_NOMEM | LLM_NONEWS | LLM_TOOLS | LLM_AA | LLM_V12 (LLM_AA·LLM_V12 는 2026-12-22 부터, LIVE 와 같은 입력). 정량 섀도는 LLM 이 없어 행이 없다';
 COMMENT ON COLUMN tb_advisor_prompt_input.prompt_version IS '프롬프트 버전';
 COMMENT ON COLUMN tb_advisor_prompt_input.system_sha256  IS '시스템 프롬프트 SHA-256';
 COMMENT ON COLUMN tb_advisor_prompt_input.user_payload   IS '사용자 메시지 JSON 원문';

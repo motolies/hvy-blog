@@ -87,6 +87,8 @@ class McpHttpTest {
         }
         for (String tool : java.util.List.of("dataFreshness", "advicePerformance", "morningPerformanceComparison", "activeAdviceWeights"))
           assertThat(client.callTool(new McpSchema.CallToolRequest(tool, Map.of())).isError()).as(tool).isFalse();
+        assertThat(client.callTool(new McpSchema.CallToolRequest("advicePerformance", Map.of())).content().toString())
+            .contains("LLM_V12-LLM_AA", "LLM_AA-LIVE", "LIVE-LLM_NOMEM", "quantSameK", "openBasis");
         assertThat(client.callTool(new McpSchema.CallToolRequest("activeAdviceWeights", Map.of())).structuredContent().toString()).contains("2020-01-01")
             .as("세트 생성 시각(as_of 는 IC 창 끝이라 생성일과 다르다)").contains("createdAt");
         assertThat(client.callTool(new McpSchema.CallToolRequest("adviceLessons", Map.of())).structuredContent().toString())

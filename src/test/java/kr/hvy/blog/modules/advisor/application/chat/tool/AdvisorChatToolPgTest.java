@@ -292,6 +292,16 @@ class AdvisorChatToolPgTest {
     assertThat(variants).as("동일가중 벤치(2026-12-21): 채점이 없으면 eqPicks 0, null 값 키(meanExcessEq·hitRateEq)는 빠진다")
         .allSatisfy(v -> assertThat(v).containsEntry("eqPicks", 0).doesNotContainKeys("meanExcessEq", "hitRateEq"));
     assertThat((String) perf.get("note")).contains("표본");
+    @SuppressWarnings("unchecked")
+    List<Map<String, Object>> pairs = (List<Map<String, Object>>) perf.get("pairs");
+    assertThat(pairs).extracting(p -> p.get("pair")).containsExactly("LLM_V12-LLM_AA", "LLM_AA-LIVE", "LIVE-LLM_NOMEM");
+    assertThat(pairs).as("짝이 없으면 날 수만").allSatisfy(p -> assertThat(p).containsEntry("pairedDays", 0).doesNotContainKey("selection"));
+    @SuppressWarnings("unchecked")
+    List<Map<String, Object>> quantSameK = (List<Map<String, Object>>) perf.get("quantSameK");
+    assertThat(quantSameK).extracting(q -> q.get("variant")).containsExactly("LIVE", "LLM_AA", "LLM_V12");
+    @SuppressWarnings("unchecked")
+    Map<String, Object> regime = (Map<String, Object>) perf.get("regime");
+    assertThat(regime.get("openBasis")).isEqualTo(Map.of("calls", 0, "missing", 0));
     assertThat(scope.calls()).containsExactly("latestAdvice", "adviceChecks", "screeningTop", "performanceSummary");
   }
 

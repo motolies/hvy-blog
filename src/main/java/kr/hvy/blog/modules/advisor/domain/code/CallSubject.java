@@ -13,6 +13,11 @@ import lombok.Getter;
 @AllArgsConstructor
 public enum CallSubject implements EnumCode<String> {
   INDEX("INDEX", "지수 방향"),
+  /**
+   * 지수 방향의 진입 시가 기준 채점(2026-12-22): 진입일 시가 → 청산일 종가. 기존 INDEX 는 기준일 종가 → 청산일 종가라 밤사이 갭이 섞인다.
+   * 두 기준을 병행 채점하고 기존 INDEX 시계열은 그대로 둔다.
+   */
+  INDEX_OPEN("INDEX_OPEN", "지수 방향(진입일 시가 기준)"),
   SECTOR("SECTOR", "주도 섹터"),
   /** 추세 지속 기간 버킷 (h=20 진단 패스, Brier 는 적중 기준 — INDEX 의 부호 기준과 섞지 않는다) */
   TREND("TREND", "추세 지속"),

@@ -26,7 +26,15 @@ public enum AdviceVariant implements EnumCode<String> {
    * 한투(KIS)·DB 도구를 쓰는 LLM 섀도(2026-12-21) — LIVE 와 같은 입력·후보에서 "뺄 종목"만 고르고, 남긴 후보 전부를 LONG·확신 0.55 픽으로,
    * 뺀 후보는 diff_json.drop 에 저장한다. 그래서 KPI 의 부가가치(픽 − 후보군)가 곧 "제외 효과"다. 기준일이 오늘(KST)인 DAILY 에서만 돈다(도구 시점값 재현 불가).
    */
-  LLM_TOOLS("LLM_TOOLS", "도구를 쓰는 LLM 제외 판단 섀도");
+  LLM_TOOLS("LLM_TOOLS", "도구를 쓰는 LLM 제외 판단 섀도"),
+  /**
+   * LIVE 와 같은 입력·같은 advice-v11 로 한 번 더 부른 섀도(2026-12-22) — LLM_AA − LIVE 가 표본 잡음이다. 문구를 바꾼 섀도(LLM_V12)의 차이가 잡음보다 큰지 재는 기준선.
+   */
+  LLM_AA("LLM_AA", "v11 재실행 A/A 섀도(잡음 기준선)"),
+  /**
+   * LIVE 와 같은 입력에 시스템 프롬프트만 advice-v12 로 바꾼 섀도(2026-12-22) — LLM_V12 − LLM_AA 가 문구 효과다(둘 다 섀도 단계의 추가 호출이라 조건이 같다).
+   */
+  LLM_V12("LLM_V12", "advice-v12 프롬프트 섀도");
 
   private final String code;
   private final String desc;

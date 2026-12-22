@@ -5,6 +5,8 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import kr.hvy.blog.modules.advisor.application.AdvisorProperties;
 import kr.hvy.blog.modules.advisor.domain.code.AdviceKind;
 import kr.hvy.blog.modules.advisor.domain.code.AdviceVariant;
@@ -86,8 +88,20 @@ public class AdvisorKpiService {
     }
   }
 
-  /** 국면 콜 요약 */
-  public record RegimeSummary(int calls, Double hitRate, Double meanBrier, Double brierSkill) {
+  /**
+   * 국면 콜 요약. calls·hitRate·meanBrier·brierSkill 은 기준일 종가 → 청산일 종가(INDEX) 기준이고, openBasis(2026-12-22)는 같은 예측을 진입일 시가 → 청산일 종가
+   * (INDEX_OPEN)로 병행 채점한 요약이다 — 밤사이 갭을 뺀 실제 보유 구간의 방향이다. 컴포넌트는 맨 뒤에 추가했다.
+   */
+  public record RegimeSummary(int calls, Double hitRate, Double meanBrier, Double brierSkill, OpenBasis openBasis) {
+
+    /** 시가 기준 병기 이전 모양 — 기존 호출·테스트 호환용 */
+    public RegimeSummary(int calls, Double hitRate, Double meanBrier, Double brierSkill) {
+      this(calls, hitRate, meanBrier, brierSkill, null);
+    }
+  }
+
+  /** 진입일 시가 기준 국면 콜 요약. calls 는 채점된 콜, missing 은 시가 누락 등으로 채점하지 못한 콜 수(적중률·Brier 에서 빠진다) */
+  public record OpenBasis(int calls, Double hitRate, Double meanBrier, Double brierSkill, int missing) {
   }
 
   /** 신뢰도 버킷 보정 행 */
@@ -206,7 +220,7 @@ public class AdvisorKpiService {
   }
 
   /**
-   * 국면(지수 방향) 콜 요약: 적중률·평균 Brier·Brier skill = 1 − Brier/0.25. kind·h 의 채점 행만 센다.
+   * 국면(지수 방향) 콜 요약: 적중률·평균 Brier·Brier skill = 1 − Brier/0.25. kind·h 의 채점 행만 센다. 진입일 시가 기준(INDEX_OPEN)은 openBasis 로 따로 낸다.
    */
   public RegimeSummary regimeSummary(AdviceVariant variant, LocalDate from, LocalDate to, AdviceKind kind, int horizonDays) {
     Map<String, Object> p = params(from, to, kind, horizonDays);
@@ -217,7 +231,27 @@ public class AdvisorKpiService {
         WHERE a.advice_kind = :kind AND a.variant = :variant AND a.base_date BETWEEN :from AND :to AND c.subject_type = 'INDEX' AND c.horizon_days = :h AND c.status = 'SCORED'
         """, p);
     Double brier = d(row.get("brier"));
-    return new RegimeSummary(((Number) row.get("n")).intValue(), d(row.get("hit_rate")), brier, brier == null ? null : 1 - brier / 0.25);
+    return new RegimeSummary(((Number) row.get("n")).intValue(), d(row.get("hit_rate")), brier, brierSkill(brier), openBasis(p));
+  }
+
+  /**
+   * regimeSummary 와 같은 조건의 INDEX_OPEN 집계. 행이 없으면(병행 채점 이전 기간) calls·missing 0.
+   */
+  private OpenBasis openBasis(Map<String, Object> p) {
+    Map<String, Object> row = jdbc.queryForMap("""
+        SELECT COUNT(*) FILTER (WHERE c.status = 'SCORED') AS n, COUNT(*) FILTER (WHERE c.status = 'MISSING') AS missing,
+               AVG(CASE WHEN c.hit THEN 1.0 ELSE 0.0 END) FILTER (WHERE c.status = 'SCORED') AS hit_rate,
+               AVG(c.brier) FILTER (WHERE c.status = 'SCORED') AS brier
+        FROM tb_advisor_call_score c JOIN tb_advisor_advice a ON a.advice_id = c.advice_id
+        WHERE a.advice_kind = :kind AND a.variant = :variant AND a.base_date BETWEEN :from AND :to AND c.subject_type = 'INDEX_OPEN' AND c.horizon_days = :h
+        """, p);
+    Double brier = d(row.get("brier"));
+    return new OpenBasis(((Number) row.get("n")).intValue(), d(row.get("hit_rate")), brier, brierSkill(brier), ((Number) row.get("missing")).intValue());
+  }
+
+  /** Brier skill = 1 − Brier/0.25 (0.25 = 항상 0.5 로 답할 때의 Brier) */
+  private static Double brierSkill(Double brier) {
+    return brier == null ? null : 1 - brier / 0.25;
   }
 
   /** 추세 전망 콜 요약 (h = trend.score-horizon-days): 지속 버킷 적중률·Brier(적중 기준), 무효화 신호 적중률 */
@@ -324,7 +358,7 @@ public class AdvisorKpiService {
     }
   }
 
-  /** 대응 차이(MORNING − DAILY) 요약: n = 기준일 수, t = mean / se (n < 2 면 se·t 는 null) */
+  /** 대응 차이(MORNING − DAILY, 변형 a − b 등) 요약: n = 기준일 수, t = mean / se (n < 2 면 se·t 는 null) */
   public record PairedDiff(int n, Double meanDiff, Double seDiff, Double t) {
   }
 
@@ -403,6 +437,226 @@ public class AdvisorKpiService {
     return new PairedDiff(n, mean, se, se > 0 ? mean / se : null);
   }
 
+  /** 하방(tailMean)으로 보는 날짜 비율 */
+  static final double TAIL_RATIO = 0.1;
+
+  /**
+   * 날짜별 차이열 1개의 요약. diff 의 se·t 는 날짜를 독립으로 본 값이라 보유 구간 겹침(h 거래일)을 반영하지 않는다 — 판정은 블록 부트스트랩 95% 구간(ciLow~ciHigh,
+   * 표본이 h×2 미만이면 null)으로 한다. sd 는 날짜별 차이의 표본 표준편차, tailMean 은 가장 나쁜 하위 10% 날짜(올림, 최소 1일)의 평균이다.
+   */
+  public record DiffStats(PairedDiff diff, Double sd, Double ciLow, Double ciHigh, Double tailMean) {
+
+    /** 날짜 순서의 차이열에서 요약을 만든다. 블록 길이는 보유 호라이즌 */
+    static DiffStats of(List<Double> diffs, int blockLen) {
+      PairedDiff paired = paired(diffs);
+      BlockBootstrap.Ci ci = BlockBootstrap.meanCi(diffs, blockLen, BlockBootstrap.DEFAULT_RESAMPLES, BlockBootstrap.DEFAULT_SEED);
+      int tail = (int) Math.ceil(diffs.size() * TAIL_RATIO);
+      Double tailMean = tail == 0 ? null : diffs.stream().sorted().limit(tail).mapToDouble(Double::doubleValue).average().orElseThrow();
+      return new DiffStats(paired, paired.seDiff() == null ? null : paired.seDiff() * Math.sqrt(paired.n()), ci == null ? null : ci.low(),
+          ci == null ? null : ci.high(), tailMean);
+    }
+  }
+
+  /**
+   * 같은 기준일의 두 변형 1쌍. picks 는 고른 LONG 픽 수(채점 여부와 무관), mean 은 채점된 LONG 픽의 비용 차감 초과수익 동일가중 평균(없으면 null),
+   * portfolio 는 관망일을 현금 0 으로 둔 값(픽이 있으면 mean, 관망이면 −벤치 수익률, 아직 채점 전이거나 벤치를 못 구하면 null), jaccard 는 픽 집합의 겹침(둘 다 관망이면 1).
+   */
+  public record VariantPair(LocalDate baseDate, int aPicks, int bPicks, Double aMean, Double bMean, double jaccard, Double aPortfolio, Double bPortfolio) {
+  }
+
+  /**
+   * 변형 a − b 의 날짜 대응 비교. selection(선택 효과)은 양쪽 모두 채점된 픽이 있는 날, overall(전체 판단 효과)은 관망일까지 포함한 portfolio 차이다.
+   * pairedDays 는 양쪽 판단 행이 모두 있는 날(미채점 포함 — meanJaccard·관망률의 표본), aOnly·bOnly 는 한쪽 행만 있어 뺀 날,
+   * overallExcluded 는 짝은 있으나 portfolio 를 못 구해(채점 전·전부 결측·벤치 없음) overall 에서 뺀 날 수다.
+   */
+  public record VariantComparison(AdviceVariant a, AdviceVariant b, LocalDate from, LocalDate to, int horizonDays, DiffStats selection, DiffStats overall,
+                                  int pairedDays, int aOnly, int bOnly, int overallExcluded, Double meanJaccard, Double aAbstainRate, Double bAbstainRate,
+                                  List<VariantPair> pairs) {
+  }
+
+  /** 변형 − 같은 판단 후보의 정량 상위 k(k = 그날 고른 픽 수). abstainDays 는 k=0 이라, unscoredDays 는 어느 한쪽에 채점된 행이 없어 뺀 날 수 */
+  public record QuantSameK(AdviceVariant variant, DiffStats stats, int abstainDays, int unscoredDays) {
+  }
+
+  /** 판단 1건의 날짜 비교 재료: LONG 픽 티커, 채점된 픽의 비용 차감 평균, 후보 채점 행의 벤치 수익률 평균 */
+  private record DaySide(LocalDate baseDate, Set<String> tickers, Double mean, Double bench) {
+
+    /** 픽이 있으면 픽 평균, 관망이면 현금 0 의 초과수익(−벤치) */
+    Double portfolio() {
+      if (!tickers.isEmpty()) {
+        return mean;
+      }
+      return bench == null ? null : -bench;
+    }
+  }
+
+  /**
+   * DAILY·결정 호라이즌의 변형 a − b 날짜 대응 비교.
+   */
+  public VariantComparison variantVsVariant(AdviceVariant a, AdviceVariant b, LocalDate from, LocalDate to) {
+    return variantVsVariant(a, b, from, to, AdviceKind.DAILY, properties.getHorizonDays());
+  }
+
+  /**
+   * 변형 a − b 날짜 대응 비교 (kind·h). 같은 기준일은 같은 시장 충격·같은 후보군을 공유하므로 날짜 단위로 짝지어야 변형의 차이만 남는다.
+   * LLM_AA − LIVE 가 표본 잡음, LLM_V12 − LLM_AA 가 문구 효과다. 픽·채점 조건은 {@link #variantSummary} 와 같다.
+   */
+  public VariantComparison variantVsVariant(AdviceVariant a, AdviceVariant b, LocalDate from, LocalDate to, AdviceKind kind, int horizonDays) {
+    Map<LocalDate, DaySide> aSides = daySides(a, from, to, kind, horizonDays);
+    Map<LocalDate, DaySide> bSides = daySides(b, from, to, kind, horizonDays);
+    List<VariantPair> pairs = new ArrayList<>();
+    for (DaySide x : aSides.values()) {
+      DaySide y = bSides.get(x.baseDate());
+      if (y != null) {
+        pairs.add(new VariantPair(x.baseDate(), x.tickers().size(), y.tickers().size(), x.mean(), y.mean(), WeeklyReviewJob.jaccard(x.tickers(), y.tickers()),
+            x.portfolio(), y.portfolio()));
+      }
+    }
+    List<Double> selection = pairs.stream().filter(p -> p.aMean() != null && p.bMean() != null).map(p -> p.aMean() - p.bMean()).toList();
+    List<Double> overall = pairs.stream().filter(p -> p.aPortfolio() != null && p.bPortfolio() != null).map(p -> p.aPortfolio() - p.bPortfolio()).toList();
+    int n = pairs.size();
+    return new VariantComparison(a, b, from, to, horizonDays, DiffStats.of(selection, horizonDays), DiffStats.of(overall, horizonDays), n,
+        aSides.size() - n, bSides.size() - n, n - overall.size(),
+        n == 0 ? null : pairs.stream().mapToDouble(VariantPair::jaccard).average().orElseThrow(),
+        n == 0 ? null : (double) pairs.stream().filter(p -> p.aPicks() == 0).count() / n,
+        n == 0 ? null : (double) pairs.stream().filter(p -> p.bPicks() == 0).count() / n, pairs);
+  }
+
+  /**
+   * 변형의 기준일별 비교 재료 (날짜 오름차순). (base_date, advice_kind, variant) 가 유일하므로 날짜당 1행이다. 후보의 소속 시장이 섞이면 벤치는 후보 구성 비율로 평균된다.
+   */
+  private Map<LocalDate, DaySide> daySides(AdviceVariant variant, LocalDate from, LocalDate to, AdviceKind kind, int horizonDays) {
+    Map<String, Object> p = params(from, to, kind, horizonDays);
+    p.put("variant", variant.getCode());
+    Map<LocalDate, DaySide> sides = new LinkedHashMap<>();
+    jdbc.query("""
+        SELECT a.base_date,
+               (SELECT STRING_AGG(pk.ticker, ',') FROM tb_advisor_pick pk WHERE pk.advice_id = a.advice_id AND pk.direction = 'LONG') AS tickers,
+               (SELECT AVG(s.cost_adj_excess)
+                FROM tb_advisor_pick pk
+                         JOIN tb_advisor_candidate_score s ON s.advice_id = pk.advice_id AND s.ticker = pk.ticker AND s.horizon_days = :h
+                WHERE pk.advice_id = a.advice_id AND pk.direction = 'LONG' AND s.status <> 'MISSING' AND s.excess_ret IS NOT NULL) AS mean,
+               (SELECT AVG(s.bench_ret) FROM tb_advisor_candidate_score s
+                WHERE s.advice_id = a.advice_id AND s.horizon_days = :h AND s.status <> 'MISSING' AND s.excess_ret IS NOT NULL) AS bench
+        FROM tb_advisor_advice a
+        WHERE a.advice_kind = :kind AND a.variant = :variant AND a.base_date BETWEEN :from AND :to AND a.data_quality = 'OK'
+        ORDER BY a.base_date
+        """, p, (rs, i) -> {
+      String tickers = rs.getString("tickers");
+      return new DaySide(rs.getObject("base_date", LocalDate.class), tickers == null ? Set.of() : Set.of(tickers.split(",")), d(rs.getObject("mean")),
+          d(rs.getObject("bench")));
+    }).forEach(side -> sides.put(side.baseDate(), side));
+    return sides;
+  }
+
+  /**
+   * DAILY·결정 호라이즌의 변형 − 정량 상위 k 비교.
+   */
+  public QuantSameK vsQuantSameK(AdviceVariant variant, LocalDate from, LocalDate to) {
+    return vsQuantSameK(variant, from, to, AdviceKind.DAILY, properties.getHorizonDays());
+  }
+
+  /**
+   * 날짜마다 그 변형이 고른 픽 수 k 만큼 같은 판단의 후보를 quant_rank 순으로 뽑은 평균과의 차이(비용 차감, kind·h). 고른 개수를 맞춰 "몇 개를 골랐나" 가 아니라
+   * "무엇을 골랐나" 만 비교한다. 상위 k 중 결측(MISSING)은 다음 순위로 채우지 않고 평균에서만 뺀다 — 픽 쪽 결측 처리와 같다.
+   */
+  public QuantSameK vsQuantSameK(AdviceVariant variant, LocalDate from, LocalDate to, AdviceKind kind, int horizonDays) {
+    Map<String, Object> p = params(from, to, kind, horizonDays);
+    p.put("variant", variant.getCode());
+    int[] excluded = new int[2];
+    List<Double> diffs = jdbc.query("""
+        SELECT x.base_date, COUNT(*) FILTER (WHERE x.picked) AS k,
+               AVG(x.v) FILTER (WHERE x.picked) AS pick_mean, AVG(x.v) FILTER (WHERE x.rn <= x.k) AS top_mean
+        FROM (SELECT a.base_date, pk.ticker IS NOT NULL AS picked, COUNT(pk.ticker) OVER (PARTITION BY a.advice_id) AS k,
+                     ROW_NUMBER() OVER (PARTITION BY a.advice_id ORDER BY c.quant_rank, c.ticker) AS rn,
+                     CASE WHEN s.status <> 'MISSING' AND s.excess_ret IS NOT NULL THEN s.cost_adj_excess END AS v
+              FROM tb_advisor_advice a
+                       JOIN tb_advisor_candidate c ON c.advice_id = a.advice_id
+                       LEFT JOIN tb_advisor_pick pk ON pk.advice_id = c.advice_id AND pk.ticker = c.ticker AND pk.direction = 'LONG'
+                       LEFT JOIN tb_advisor_candidate_score s ON s.advice_id = c.advice_id AND s.ticker = c.ticker AND s.horizon_days = :h
+              WHERE a.advice_kind = :kind AND a.variant = :variant AND a.base_date BETWEEN :from AND :to AND a.data_quality = 'OK') x
+        GROUP BY x.base_date ORDER BY x.base_date
+        """, p, (rs, i) -> {
+      if (rs.getInt("k") == 0) {
+        excluded[0]++;
+        return null;
+      }
+      Double pickMean = d(rs.getObject("pick_mean"));
+      Double topMean = d(rs.getObject("top_mean"));
+      if (pickMean == null || topMean == null) {
+        excluded[1]++;
+        return null;
+      }
+      return pickMean - topMean;
+    }).stream().filter(Objects::nonNull).toList();
+    return new QuantSameK(variant, DiffStats.of(diffs, horizonDays), excluded[0], excluded[1]);
+  }
+
+  /**
+   * 도구 응답용 변형 쌍 블록: 문구 효과(V12−AA)·표본 잡음(AA−LIVE)·메모리 효과(LIVE−NOMEM). 짝이 없으면 pairedDays 0 만 싣고, 날짜별 행은 응답 크기 때문에 뺀다.
+   */
+  public List<Map<String, Object>> pairBlock(LocalDate from, LocalDate to, AdviceKind kind, int horizonDays) {
+    return List.of(pairRow(variantVsVariant(AdviceVariant.LLM_V12, AdviceVariant.LLM_AA, from, to, kind, horizonDays)),
+        pairRow(variantVsVariant(AdviceVariant.LLM_AA, AdviceVariant.LIVE, from, to, kind, horizonDays)),
+        pairRow(variantVsVariant(AdviceVariant.LIVE, AdviceVariant.LLM_NOMEM, from, to, kind, horizonDays)));
+  }
+
+  /**
+   * 도구 응답용 정량 상위 k 대조 블록 (LIVE·LLM_AA·LLM_V12).
+   */
+  public List<Map<String, Object>> quantSameKBlock(LocalDate from, LocalDate to, AdviceKind kind, int horizonDays) {
+    List<Map<String, Object>> rows = new ArrayList<>();
+    for (AdviceVariant variant : List.of(AdviceVariant.LIVE, AdviceVariant.LLM_AA, AdviceVariant.LLM_V12)) {
+      QuantSameK q = vsQuantSameK(variant, from, to, kind, horizonDays);
+      Map<String, Object> row = new LinkedHashMap<>();
+      row.put("variant", variant.getCode());
+      row.putAll(statsRow(q.stats()));
+      row.put("abstainDays", q.abstainDays());
+      row.put("unscoredDays", q.unscoredDays());
+      rows.add(row);
+    }
+    return rows;
+  }
+
+  /** 변형 쌍 1개의 응답 행 (짝이 없으면 쌍 이름·날 수만) */
+  private static Map<String, Object> pairRow(VariantComparison c) {
+    Map<String, Object> row = new LinkedHashMap<>();
+    row.put("pair", c.a().getCode() + "-" + c.b().getCode());
+    row.put("pairedDays", c.pairedDays());
+    row.put("aOnly", c.aOnly());
+    row.put("bOnly", c.bOnly());
+    if (c.pairedDays() == 0) {
+      return row;
+    }
+    row.put("selection", statsRow(c.selection()));
+    row.put("overall", statsRow(c.overall()));
+    row.put("overallExcluded", c.overallExcluded());
+    row.put("meanJaccard", round(c.meanJaccard()));
+    row.put("aAbstainRate", round(c.aAbstainRate()));
+    row.put("bAbstainRate", round(c.bAbstainRate()));
+    return row;
+  }
+
+  /** 차이열 요약의 응답 행 (값이 없는 키는 싣지 않는다) */
+  private static Map<String, Object> statsRow(DiffStats s) {
+    Map<String, Object> row = new LinkedHashMap<>();
+    row.put("n", s.diff().n());
+    putIfPresent(row, "meanDiff", s.diff().meanDiff());
+    putIfPresent(row, "seDiff", s.diff().seDiff());
+    putIfPresent(row, "t", s.diff().t());
+    putIfPresent(row, "ciLow", s.ciLow());
+    putIfPresent(row, "ciHigh", s.ciHigh());
+    putIfPresent(row, "sd", s.sd());
+    putIfPresent(row, "tailMean", s.tailMean());
+    return row;
+  }
+
+  private static void putIfPresent(Map<String, Object> row, String key, Double value) {
+    if (value != null) {
+      row.put(key, round(value));
+    }
+  }
+
   /**
    * DAILY·결정 호라이즌 보정 표 — 교훈(WEEKLY_REVIEW)·프롬프트 실적 블록의 입력.
    */
@@ -414,13 +668,21 @@ public class AdvisorKpiService {
    * 신뢰도 버킷별 보정 표 (LIVE, LONG, kind·h).
    */
   public List<CalibrationRow> calibration(LocalDate from, LocalDate to, AdviceKind kind, int horizonDays) {
+    return calibration(from, to, kind, horizonDays, AdviceVariant.LIVE);
+  }
+
+  /**
+   * 변형별 신뢰도 버킷 보정 표 (LONG, kind·h). 버킷은 저장된 확신도 그대로라 LLM_V12 는 0.45·0.50 도 나온다.
+   */
+  public List<CalibrationRow> calibration(LocalDate from, LocalDate to, AdviceKind kind, int horizonDays, AdviceVariant variant) {
     Map<String, Object> p = params(from, to, kind, horizonDays);
+    p.put("variant", variant.getCode());
     return jdbc.query("""
         SELECT pk.conviction, COUNT(*) AS n, AVG(CASE WHEN s.excess_ret > 0 THEN 1.0 ELSE 0.0 END) AS hit_rate, AVG(s.excess_ret) AS mean_excess
         FROM tb_advisor_pick pk
                  JOIN tb_advisor_advice a ON a.advice_id = pk.advice_id
                  JOIN tb_advisor_candidate_score s ON s.advice_id = pk.advice_id AND s.ticker = pk.ticker AND s.horizon_days = :h
-        WHERE a.advice_kind = :kind AND a.variant = 'LIVE' AND a.base_date BETWEEN :from AND :to AND a.data_quality = 'OK'
+        WHERE a.advice_kind = :kind AND a.variant = :variant AND a.base_date BETWEEN :from AND :to AND a.data_quality = 'OK'
           AND pk.direction = 'LONG' AND s.status <> 'MISSING' AND s.excess_ret IS NOT NULL
         GROUP BY pk.conviction ORDER BY pk.conviction
         """, p, (rs, i) -> new CalibrationRow(rs.getDouble("conviction"), rs.getInt("n"), d(rs.getObject("hit_rate")), d(rs.getObject("mean_excess"))));

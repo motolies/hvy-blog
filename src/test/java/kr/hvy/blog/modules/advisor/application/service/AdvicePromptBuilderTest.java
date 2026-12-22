@@ -194,6 +194,69 @@ class AdvicePromptBuilderTest {
     assertThat(plain).doesNotContain("\"regime\"").doesNotContain("\"theme\":{");
   }
 
+  @Test
+  @DisplayName("citeIndex: 전송 JSON 의 반올림 값으로 시장·업종 이름 → 값을 만들고, null 열은 NaN, 불리언 열은 1/0, 문자 열과 후보 행은 넣지 않는다")
+  void citeIndexFromSentJson() {
+    Map<String, Double> index = builder.citeIndex(builder.build(market(), screening(2), null, List.of(), Map.of(), DataQuality.OK));
+
+    assertThat(index).containsEntry("market.index.0001.r5", -0.0113).containsEntry("market.index.0001.close", 2731.44)
+        .containsEntry("market.flow.KOSPI.frgn5", -4100.0).containsEntry("market.global.SPX.r20", 0.0312)
+        .containsEntry("market.link.0001.SPX.beta", 0.512).containsEntry("market.link.1001.COMP.n", 0.0)
+        .containsEntry("market.trend.0001.score", 4.0).containsEntry("market.trend.0001.components.ma20", 1.0)
+        .containsEntry("market.trend.0001.base.fwd5.pUp", 0.61);
+    assertThat(index).as("원값 0.01023·0.012345·0.91667 이 아니라 전송된 반올림 값").containsEntry("market.sigma5d.0001", 0.0102)
+        .containsEntry("sectors.G2510.rs5", 0.0123).containsEntry("sectors.G2510.mom", 0.9167).containsEntry("sectors.G3020.cw5", -0.0231);
+    assertThat(index).as("열은 있는데 값이 null — 객체 블록은 키가 생략되고 표는 null 이 남는다")
+        .containsEntry("market.index.0001.r60", Double.NaN).containsEntry("market.flow.KOSPI.indi5", Double.NaN)
+        .containsEntry("market.link.1001.COMP.beta", Double.NaN).containsEntry("sectors.G3020.rs20", Double.NaN);
+    assertThat(index).doesNotContainKeys("market.index.0001.name", "market.trend.0001.code", "market.trend.0001.since", "sectors.G2510.name",
+        "market.index.9999.r5");
+    assertThat(index).as("불리언 열은 1/0").containsEntry("sectors.G2510.consistent", 1.0).containsEntry("sectors.G2510.overheated", 0.0)
+        .containsEntry("sectors.G3020.consistent", 0.0);
+    assertThat(index.keySet()).as("theme 블록 없음, 후보 행은 대상이 아니다").noneMatch(k -> k.startsWith("theme.") || k.contains("T00"));
+  }
+
+  @Test
+  @DisplayName("citeIndex: theme 표는 columns 로 열을 정하고, 절단된 페이로드에서도 시장 값이 같으며, 블록이 없으면 비어 있다")
+  void citeIndexThemeTruncationAndMissingBlocks() {
+    PromptPayload themed = new PromptPayload("{\"theme\":{\"columns\":[\"code\",\"members\",\"strength\",\"leaders\",\"rsEq20\",\"rsEq60\"],"
+        + "\"rows\":[[\"5\",31,\"STRONG\",[\"삼성전자\"],0.0251,null]]}}", List.of(), List.of(), 0, false, 0);
+    assertThat(builder.citeIndex(themed)).isEqualTo(Map.of("theme.5.members", 31.0, "theme.5.rsEq20", 0.0251, "theme.5.rsEq60", Double.NaN));
+
+    Map<String, Double> full = builder.citeIndex(builder.build(market(), screening(30), null, List.of(), Map.of(), DataQuality.OK));
+    properties.getPrompt().setMaxInputChars(2_400);
+    PromptPayload truncated = builder.build(market(), screening(30), null, List.of(), Map.of(), DataQuality.OK);
+    assertThat(truncated.truncated()).isTrue();
+    assertThat(builder.citeIndex(truncated)).isEqualTo(full);
+
+    assertThat(builder.citeIndex(new PromptPayload("{\"asOf\":\"2026-09-11\"}", List.of(), List.of(), 0, false, 0))).isEmpty();
+    assertThat(builder.citeIndex(null)).isEmpty();
+  }
+
+  @Test
+  @DisplayName("citeIndex 의 null 표시용 열 목록은 실제 전송하는 market 블록의 숫자 열과 같다 — 열을 더하면 목록도 고친다")
+  void citeColumnsMatchPayload() {
+    MarketFeatures base = market();
+    MarketFeatures filled = new MarketFeatures(base.asOf(),
+        List.of(new MarketFeatures.IndexFeature("0001", "KOSPI", 1, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0)),
+        List.of(new MarketFeatures.FlowFeature("KOSPI", 1L, 1L, 1L, 1L, 1L, 1L)), base.global(), base.topSectors(), base.bottomSectors(),
+        base.sigma5d(), base.globalAsOf(), base.globalAgeTradingDays(), base.flowAsOf(), base.sectorAsOf(), base.entryDate(), base.exitDate(),
+        base.trends(), base.links().subList(0, 1), base.sectorIndexAsOf());
+    Map<String, Double> index = builder.citeIndex(builder.build(filled, screening(1), null, List.of(), Map.of(), DataQuality.OK));
+
+    assertThat(index.entrySet().stream().filter(e -> e.getKey().startsWith("market.")).filter(e -> e.getValue().isNaN())).as("값이 다 있으면 NaN 이 없다").isEmpty();
+    assertThat(columns(index, "market.index.0001.")).containsExactlyInAnyOrderElementsOf(AdvicePromptBuilder.CITE_INDEX_COLUMNS);
+    assertThat(columns(index, "market.flow.KOSPI.")).containsExactlyInAnyOrderElementsOf(AdvicePromptBuilder.CITE_FLOW_COLUMNS);
+    assertThat(columns(index, "market.global.SPX.")).containsExactlyInAnyOrderElementsOf(AdvicePromptBuilder.CITE_GLOBAL_COLUMNS);
+    assertThat(columns(index, "market.link.0001.SPX.")).containsExactlyInAnyOrderElementsOf(AdvicePromptBuilder.CITE_LINK_COLUMNS);
+    assertThat(columns(index, "market.trend.0001.")).filteredOn(c -> !c.startsWith("components."))
+        .containsExactlyInAnyOrderElementsOf(AdvicePromptBuilder.CITE_TREND_COLUMNS);
+  }
+
+  private static List<String> columns(Map<String, Double> index, String prefix) {
+    return index.keySet().stream().filter(k -> k.startsWith(prefix)).map(k -> k.substring(prefix.length())).toList();
+  }
+
   /** 반도체(G2510)는 세 구간 연속 초과(consistent), 음식료(G3020)는 업종 지수 없음(rs·mom null, consistent false) */
   static MarketFeatures market() {
     return new MarketFeatures(LocalDate.of(2026, 9, 11),

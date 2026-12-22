@@ -1,11 +1,17 @@
 package kr.hvy.blog.modules.advisor.application.service;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import kr.hvy.blog.modules.advisor.application.AdvisorProperties;
 import kr.hvy.blog.modules.advisor.client.llm.AdviceResponse;
 import kr.hvy.blog.modules.advisor.domain.code.DirectionCall;
@@ -39,6 +45,8 @@ import org.apache.commons.lang3.StringUtils;
  *   <li>advice-v8(M6)·regime-policy-v2: 합성 국면의 사전 등록 정책 표(RegimePolicy) — LONG 확신 상한 클램프, LONG 개수 상한(확신 낮은 LONG 부터 제거).
  *       정책이 없으면(국면 미계산·추세 없음) 기존 규칙과 같다. 정책 적용 내역은 stats.policy 에 남고 픽 제거율(removed)에는 넣지 않는다 — 정책은 모델 이탈이 아니라
  *       사전에 정한 한도라 PARTIAL 경보를 울릴 이유가 없다</li>
+ *   <li>advice-v12 섀도: 픽 확신도 격자를 Options 로 받는다(0.45·0.50 추가). 스냅 뒤 0.50 미만 픽은 제거(belowEven) — 기본 격자는 최솟값이 0.55 라 해당 없음</li>
+ *   <li>인용 판정 기록(2026-12-22, 기록만): 픽마다 인용을 입력과 대조한 판정 건수와 근거 그룹 수를 stats.cited 에 남긴다(CitedAudit). 픽 결과는 바꾸지 않는다</li>
  * </ul>
  * 제거율(제거 픽 / 원본 픽)이 30% 를 넘으면 모델·프롬프트가 어긋난 신호로 보고 run 을 PARTIAL 로 둔다.
  */
@@ -104,6 +112,21 @@ public final class AdviceGuard {
   static final int SUMMARY_LIMIT = 900;
   static final double CITED_REL_TOLERANCE = 0.02;
   static final double CITED_ABS_TOLERANCE = 1e-4;
+  /** 픽으로 남길 최소 확신(확률 0.50) — 이보다 낮으면 지수를 이길 확률이 절반 미만이라 매수 추천이 아니다 */
+  static final double MIN_PICK_CONVICTION = 0.50;
+
+  /**
+   * 프롬프트 버전별 검증 옵션.
+   *
+   * @param pickConvictions 픽 확신도 스냅 격자(응답 스키마의 enum 과 같은 값). pUp·추세 전망 confidence 는 항상 AdviceSchemaFactory.CONVICTIONS
+   * @param citeIndex       실제 전송 페이로드에서 만든 시장·업종·테마 인용 조회표(이름 → 값, AdvicePromptBuilder.citeIndex). null 이면 대조하지 않는다(unverified).
+   *                        값 NaN 은 "열은 입력에 있는데 값이 null" 이라는 표시다
+   */
+  public record Options(List<String> pickConvictions, Map<String, Double> citeIndex) {
+
+    /** 발행본(advice-v11)과 같은 검증 — 기존 격자, 시장·업종·테마 인용 대조 없음 */
+    static final Options DEFAULT = new Options(AdviceSchemaFactory.CONVICTIONS, null);
+  }
 
   /** 검증 결과. outlooks 는 지수별 추세 지속 전망(0001·1001 순, 폴백 포함 항상 2개) */
   public record Result(MarketRegimeCode regime, DirectionCall kospiDir, DirectionCall kosdaqDir, double pUp, String rationale,
@@ -168,8 +191,17 @@ public final class AdviceGuard {
    */
   public Result validate(AdviceResponse response, List<CandidateRow> candidates, SectorContext sectors, Map<String, MarketTrendCode> trends,
       NewsBlock news, MarketRegime.Policy policy, PickBounds bounds) {
+    return validate(response, candidates, sectors, trends, news, policy, bounds, Options.DEFAULT);
+  }
+
+  /**
+   * @param options 픽 확신도 격자·인용 조회표. citeIndex 는 인용 판정 기록(stats.cited)에만 쓰고 픽 결과에는 영향이 없다
+   */
+  public Result validate(AdviceResponse response, List<CandidateRow> candidates, SectorContext sectors, Map<String, MarketTrendCode> trends,
+      NewsBlock news, MarketRegime.Policy policy, PickBounds bounds, Options options) {
     Map<String, Object> stats = new LinkedHashMap<>();
     PolicyCounter policyCounter = new PolicyCounter(policy);
+    CitedAudit citedAudit = new CitedAudit(options.citeIndex());
     Map<String, Set<String>> newsTickers = news == null ? Map.of() : news.tickersById();
     Map<String, String> sectorNames = sectors == null ? Map.of() : sectors.names();
     Set<String> consistentSectors = sectors == null ? Set.of() : sectors.consistent();
@@ -233,12 +265,19 @@ public final class AdviceGuard {
           continue;
         }
         CandidateRow candidate = byTicker.get(p.ticker());
-        List<CitedFeature> cited = checkCited(p.citedFeatures(), candidate, stats);
+        Map<String, Double> known = p.citedFeatures() == null || p.citedFeatures().isEmpty() ? Map.of() : knownFeatures(candidate);
+        citedAudit.record(p.citedFeatures(), known);
+        List<CitedFeature> cited = checkCited(p.citedFeatures(), known, stats);
         if (cited == null) {
           removed++;
           continue;
         }
-        double conviction = conviction(p.conviction(), stats, "clampedConviction");
+        double conviction = conviction(p.conviction(), stats, "clampedConviction", options.pickConvictions());
+        if (conviction < MIN_PICK_CONVICTION - RegimePolicy.EPS) {
+          increment(stats, "belowEven");
+          removed++;
+          continue;
+        }
         conviction = capBySector(conviction, candidate, overheatedSectors, stats);
         conviction = policyCounter.capConviction(conviction);
         picks.add(PickRow.builder()
@@ -268,6 +307,7 @@ public final class AdviceGuard {
     }
     stats.put("originalPicks", original);
     stats.put("removed", removed);
+    stats.put(CitedAudit.KEY, citedAudit.summary());
     if (policy != null) {
       stats.put("policy", policyCounter.summary());
     }
@@ -370,12 +410,32 @@ public final class AdviceGuard {
   }
 
   /**
-   * 인용 특징을 후보의 특징·시그널 원값과 대조한다. 이름이 없거나 값이 허용오차 밖이면 null(픽 폐기). 인용이 없으면 빈 목록(허용).
+   * 인용 특징을 후보의 특징·시그널 원값과 대조한다. 값이 허용오차 밖이면 null(픽 폐기). 인용이 없으면 빈 목록(허용), 후보 특징이 아닌 이름은 여기서 거르지 않는다
+   * (판정 기록은 CitedAudit).
    */
-  private static List<CitedFeature> checkCited(List<AdviceResponse.Cited> cited, CandidateRow candidate, Map<String, Object> stats) {
+  private static List<CitedFeature> checkCited(List<AdviceResponse.Cited> cited, Map<String, Double> known, Map<String, Object> stats) {
     if (cited == null || cited.isEmpty()) {
       return List.of();
     }
+    List<CitedFeature> result = new ArrayList<>();
+    for (AdviceResponse.Cited c : cited) {
+      if (c == null || c.name() == null) {
+        continue;
+      }
+      Double actual = known.get(c.name());
+      if (actual != null && outOfTolerance(actual, c.value())) {
+        increment(stats, "citedMismatch");
+        return null;
+      }
+      result.add(new CitedFeature(c.name(), c.value()));
+    }
+    return result;
+  }
+
+  /**
+   * 후보의 숫자 특징·시그널 원값·점수를 이름 → 값으로 모은다. 프롬프트 표 열 이름은 특징 키의 별칭으로 넣는다. 값이 null 인 열은 키가 없거나 값이 null 이다.
+   */
+  static Map<String, Double> knownFeatures(CandidateRow candidate) {
     Map<String, Double> known = new LinkedHashMap<>();
     candidate.features().forEach((k, v) -> {
       if (v instanceof Number n) {
@@ -401,25 +461,189 @@ public final class AdviceGuard {
     if (secCons != null) {
       known.putIfAbsent("secCons", secCons.doubleValue());
     }
-    List<CitedFeature> result = new ArrayList<>();
-    for (AdviceResponse.Cited c : cited) {
-      if (c == null || c.name() == null) {
-        continue;
-      }
-      Double actual = known.get(c.name());
-      if (actual == null) {
-        // 종목 특징이 아닌 시장·섹터 인용은 검증 대상 밖 — 기록만
-        result.add(new CitedFeature(c.name(), c.value()));
-        continue;
-      }
-      double tolerance = Math.max(CITED_ABS_TOLERANCE, Math.abs(actual) * CITED_REL_TOLERANCE);
-      if (Math.abs(actual - c.value()) > tolerance) {
-        increment(stats, "citedMismatch");
-        return null;
-      }
-      result.add(new CitedFeature(c.name(), c.value()));
+    return known;
+  }
+
+  /** 인용값이 실제 값의 허용오차(상대 2% 또는 절대 1e-4 중 큰 쪽) 밖인지 */
+  private static boolean outOfTolerance(double actual, double value) {
+    return Math.abs(actual - value) > Math.max(CITED_ABS_TOLERANCE, Math.abs(actual) * CITED_REL_TOLERANCE);
+  }
+
+  /**
+   * 인용 1건의 판정. key 는 stats.cited 의 키다.
+   * <p>
+   * 판정 순서(먼저 맞는 것 하나):
+   * <ol>
+   *   <li>후보 특징(별칭 포함)에 값이 있는 이름 → MATCH / MISMATCH_CANDIDATE</li>
+   *   <li>후보 표의 숫자 열·별칭인데 이 후보의 값이 null → NULL_FEATURE</li>
+   *   <li>citeIndex 가 null → UNVERIFIED</li>
+   *   <li>citeIndex 에 있는 이름 → MATCH / MISMATCH_CONTEXT, 값이 NaN(null 표시)이면 NULL_FEATURE</li>
+   *   <li>접두사 market.·sectors.·theme. 로 시작 → 행 식별값이나 열이 빠져 조각 수가 모자라면(sectors.rs20) AMBIGUOUS, 조각 수가 맞으면 UNKNOWN
+   *       (없는 코드·없는 열·문자 열)</li>
+   *   <li>시장·업종·테마를 가리키지만 규칙을 따르지 않은 이름 → AMBIGUOUS. 이름이 비었거나, 맥락 낱말(CONTEXT_WORDS)을 포함하거나(kospiR5),
+   *       점으로 나눈 조각이 citeIndex 의 코드·열 이름과 같은 경우다(rs20, SPX.r5)</li>
+   *   <li>나머지 → UNKNOWN (roe 처럼 입력 어디에도 없는 특징명)</li>
+   * </ol>
+   */
+  enum CitedVerdict {
+    MATCH("match"),
+    /** 후보 특징 불일치 — 픽도 폐기된다(citedMismatch) */
+    MISMATCH_CANDIDATE("mismatchCandidate"),
+    /** 시장·업종·테마 값 불일치 — 기록만 하고 픽은 유지한다 */
+    MISMATCH_CONTEXT("mismatchContext"),
+    NULL_FEATURE("nullFeature"),
+    UNKNOWN("unknown"),
+    AMBIGUOUS("ambiguous"),
+    UNVERIFIED("unverified");
+
+    private final String key;
+
+    CitedVerdict(String key) {
+      this.key = key;
     }
-    return result;
+
+    String key() {
+      return key;
+    }
+  }
+
+  /**
+   * 근거 그룹. 같은 성격의 숫자를 여러 개 인용해도 근거는 하나로 센다. score 는 구성 특징과 중복이라 그룹이 없다.
+   */
+  enum CitedGroup {
+    PRICE, FLOW, ACTIVITY, SECTOR_THEME, VOLATILITY, VALUATION, MARKET
+  }
+
+  /**
+   * 인용 판정 기록기: 픽 결과는 건드리지 않고 판정별 건수와 근거 그룹 수만 센다(stats.cited). 인용 건수 기준이라 한 픽에 불일치가 둘이면
+   * mismatchCandidate 는 2, 픽 기준인 citedMismatch 는 1 이다.
+   */
+  static final class CitedAudit {
+
+    static final String KEY = "cited";
+    private static final List<String> CONTEXT_PREFIXES = List.of("market.", "sectors.", "theme.");
+    /** 이름 규칙이 요구하는 조각 수가 기본(sectors·theme 3, market 4)과 다른 market 블록 */
+    private static final Map<String, Integer> MARKET_SEGMENTS = Map.of("sigma5d", 3, "link", 5);
+    /** 시장·업종·테마를 가리키는 낱말(소문자 비교) */
+    private static final List<String> CONTEXT_WORDS = List.of("market", "sector", "theme", "kospi", "kosdaq", "regime",
+        "시장", "업종", "섹터", "테마", "코스피", "코스닥");
+    /** 후보 표의 숫자 열과 별칭 → 근거 그룹. 여기 있는 이름은 "입력에 있는 후보 열" 이다. 그룹이 없는 score 는 따로 본다 */
+    private static final Map<String, CitedGroup> CANDIDATE_GROUPS = Map.ofEntries(
+        Map.entry("r20", CitedGroup.PRICE), Map.entry("r60", CitedGroup.PRICE),
+        Map.entry("rsIdx", CitedGroup.PRICE), Map.entry("rsIdx20d", CitedGroup.PRICE), Map.entry("RS_INDEX", CitedGroup.PRICE),
+        Map.entry("distHigh", CitedGroup.PRICE), Map.entry("distHigh52w", CitedGroup.PRICE),
+        Map.entry("frgnFlow", CitedGroup.FLOW), Map.entry("FOREIGN_FLOW", CitedGroup.FLOW),
+        Map.entry("instFlow", CitedGroup.FLOW), Map.entry("INST_FLOW", CitedGroup.FLOW),
+        Map.entry("tvRatio", CitedGroup.ACTIVITY),
+        Map.entry("secRs60", CitedGroup.SECTOR_THEME), Map.entry("secCons", CitedGroup.SECTOR_THEME),
+        Map.entry("vol20", CitedGroup.VOLATILITY), Map.entry(CandidateScreeningService.FEATURE_VOL20D, CitedGroup.VOLATILITY),
+        Map.entry("per", CitedGroup.VALUATION), Map.entry("pbr", CitedGroup.VALUATION));
+
+    private final Map<String, Double> citeIndex;
+    private final Set<String> contextSegments;
+    private final Map<CitedVerdict, Integer> verdicts = new EnumMap<>(CitedVerdict.class);
+    private final Map<String, Integer> groups = new TreeMap<>();
+    private int picks;
+    private int emptyPicks;
+    private int total;
+
+    CitedAudit(Map<String, Double> citeIndex) {
+      this.citeIndex = citeIndex;
+      this.contextSegments = contextSegments(citeIndex);
+    }
+
+    /** 픽 1개의 인용을 전부 센다(폐기될 픽 포함). known 은 knownFeatures 결과 */
+    void record(List<AdviceResponse.Cited> cited, Map<String, Double> known) {
+      List<AdviceResponse.Cited> items = cited == null ? List.of() : cited.stream().filter(Objects::nonNull).toList();
+      picks++;
+      if (items.isEmpty()) {
+        emptyPicks++;
+      }
+      for (AdviceResponse.Cited c : items) {
+        total++;
+        verdicts.merge(classify(c, known, citeIndex, contextSegments), 1, Integer::sum);
+      }
+      groups.merge(String.valueOf(groupsOf(items).size()), 1, Integer::sum);
+    }
+
+    /** guard_json.cited: 판정 키는 0 이어도 남긴다. 판정 건수의 합 = total, groups 값의 합 = picks */
+    Map<String, Object> summary() {
+      Map<String, Object> m = new LinkedHashMap<>();
+      m.put("picks", picks);
+      m.put("emptyPicks", emptyPicks);
+      m.put("total", total);
+      for (CitedVerdict v : CitedVerdict.values()) {
+        m.put(v.key(), verdicts.getOrDefault(v, 0));
+      }
+      m.put("groups", new LinkedHashMap<>(groups));
+      return m;
+    }
+
+    /** 인용 1건을 판정한다. 순서와 경계는 CitedVerdict 참고 */
+    static CitedVerdict classify(AdviceResponse.Cited cited, Map<String, Double> known, Map<String, Double> citeIndex, Set<String> contextSegments) {
+      String name = cited.name() == null ? "" : cited.name();
+      Double actual = known.get(name);
+      if (actual != null && Double.isFinite(actual)) {
+        return outOfTolerance(actual, cited.value()) ? CitedVerdict.MISMATCH_CANDIDATE : CitedVerdict.MATCH;
+      }
+      if (actual != null || CANDIDATE_GROUPS.containsKey(name)) {
+        return CitedVerdict.NULL_FEATURE;
+      }
+      if (citeIndex == null) {
+        return CitedVerdict.UNVERIFIED;
+      }
+      Double context = citeIndex.get(name);
+      if (context != null) {
+        if (context.isNaN()) {
+          return CitedVerdict.NULL_FEATURE;
+        }
+        return outOfTolerance(context, cited.value()) ? CitedVerdict.MISMATCH_CONTEXT : CitedVerdict.MATCH;
+      }
+      if (CONTEXT_PREFIXES.stream().anyMatch(name::startsWith)) {
+        return hasRowAndColumn(name) ? CitedVerdict.UNKNOWN : CitedVerdict.AMBIGUOUS;
+      }
+      return looksLikeContext(name, contextSegments) ? CitedVerdict.AMBIGUOUS : CitedVerdict.UNKNOWN;
+    }
+
+    /** 인용 이름들의 근거 그룹 집합. 값 일치 여부와 무관하게 이름으로만 정하고, 규칙 밖 이름은 그룹이 없다 */
+    static Set<CitedGroup> groupsOf(List<AdviceResponse.Cited> cited) {
+      Set<CitedGroup> result = EnumSet.noneOf(CitedGroup.class);
+      for (AdviceResponse.Cited c : cited) {
+        String name = c.name() == null ? "" : c.name();
+        CitedGroup group = CANDIDATE_GROUPS.get(name);
+        if (group != null) {
+          result.add(group);
+        } else if (name.startsWith("market.")) {
+          result.add(CitedGroup.MARKET);
+        } else if (name.startsWith("sectors.") || name.startsWith("theme.")) {
+          result.add(CitedGroup.SECTOR_THEME);
+        }
+      }
+      return result;
+    }
+
+    /** citeIndex 이름을 점으로 나눈 조각(코드·열 이름) 전체 */
+    static Set<String> contextSegments(Map<String, Double> citeIndex) {
+      Set<String> segments = new HashSet<>();
+      if (citeIndex != null) {
+        citeIndex.keySet().forEach(k -> segments.addAll(List.of(k.split("\\."))));
+      }
+      return segments;
+    }
+
+    /** 접두사가 맞는 이름에 행 식별값과 열이 다 있는지 — 빈 조각을 뺀 조각 수로 본다 */
+    private static boolean hasRowAndColumn(String name) {
+      List<String> parts = Arrays.stream(name.split("\\.")).filter(StringUtils::isNotBlank).toList();
+      int required = !name.startsWith("market.") ? 3 : parts.size() < 2 ? 4 : MARKET_SEGMENTS.getOrDefault(parts.get(1), 4);
+      return parts.size() >= required;
+    }
+
+    /** 규칙 밖 이름이 시장·업종·테마를 가리키는지 */
+    private static boolean looksLikeContext(String name, Set<String> contextSegments) {
+      String lower = name.toLowerCase(Locale.ROOT);
+      return name.isBlank() || CONTEXT_WORDS.stream().anyMatch(lower::contains)
+          || Arrays.stream(name.split("\\.")).anyMatch(contextSegments::contains);
+    }
   }
 
   /**
@@ -468,9 +692,16 @@ public final class AdviceGuard {
   }
 
   /**
-   * 허용 이산값 중 가장 가까운 값. null·파싱 실패는 0.55.
+   * 기존 격자(CONVICTIONS)로 스냅한다 — pUp·추세 전망 confidence·아침 재판정용.
    */
   static double conviction(String value, Map<String, Object> stats, String key) {
+    return conviction(value, stats, key, AdviceSchemaFactory.CONVICTIONS);
+  }
+
+  /**
+   * 허용 이산값(grid) 중 가장 가까운 값. null·파싱 실패는 격자와 무관하게 0.55.
+   */
+  static double conviction(String value, Map<String, Object> stats, String key, List<String> grid) {
     double parsed;
     try {
       parsed = value == null ? Double.NaN : Double.parseDouble(value.trim());
@@ -483,7 +714,7 @@ public final class AdviceGuard {
     }
     double best = 0.55;
     double bestDiff = Double.MAX_VALUE;
-    for (String allowed : AdviceSchemaFactory.CONVICTIONS) {
+    for (String allowed : grid) {
       double a = Double.parseDouble(allowed);
       if (Math.abs(a - parsed) < bestDiff) {
         bestDiff = Math.abs(a - parsed);

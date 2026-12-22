@@ -206,6 +206,7 @@ public class WeeklyReviewJob implements AdvisorJob {
       if (kpiLines.isEmpty()) {
         kpiLines.add("채점된 픽 없음");
       }
+      v12Line(from, today).ifPresent(kpiLines::add);
     });
     // 메모리 점검(note-v1, 격리): LIVE vs NOMEM 행동 차이 + 확정 지연 노트 — KPI 블록에 2줄
     steps.run("MEMORY", () -> memoryLines(execution, today, kpiLines));
@@ -483,6 +484,31 @@ public class WeeklyReviewJob implements AdvisorJob {
     int stale = notes.countStaleOpen(staleBefore);
     lines.add(String.format("OPEN 노트 %d영업일 초과: %d건", STALE_NOTE_TRADING_DAYS, stale));
     execution.putMetadata("staleNotes", stale);
+  }
+
+  /**
+   * v12 비교 실험 1줄: 문구 효과(V12−AA)와 표본 잡음(AA−LIVE)의 선택 효과 ± se (n = 채점된 짝 날 수), 픽 겹침. se 는 5거래일 보유 구간의 겹침을 반영하지 않아 문구에 밝힌다. 같은 기준일의 AA·V12 짝이 없으면(섀도 꺼짐) 줄을 내지 않는다.
+   */
+  private Optional<String> v12Line(LocalDate from, LocalDate to) {
+    AdvisorKpiService.VariantComparison v12 = kpi.variantVsVariant(AdviceVariant.LLM_V12, AdviceVariant.LLM_AA, from, to);
+    if (v12.pairedDays() == 0) {
+      return Optional.empty();
+    }
+    AdvisorKpiService.VariantComparison aa = kpi.variantVsVariant(AdviceVariant.LLM_AA, AdviceVariant.LIVE, from, to);
+    return Optional.of(String.format("v12 비교 %d일: V12−AA 선택 효과 %s · AA−LIVE(잡음) %s · Jaccard V12/AA %s, AA/LIVE %s (se 는 겹침 미반영)", v12.pairedDays(),
+        diffText(v12.selection().diff()), diffText(aa.selection().diff()), ratioText(v12.meanJaccard()), ratioText(aa.meanJaccard())));
+  }
+
+  /** 대응 차이 표기: "+0.12%p ±0.30 (n=8)", 채점된 짝이 없으면 "채점 대기" */
+  private static String diffText(AdvisorKpiService.PairedDiff diff) {
+    if (diff.meanDiff() == null) {
+      return "채점 대기";
+    }
+    return String.format("%+.2f%%p ±%s (n=%d)", pct(diff.meanDiff()), diff.seDiff() == null ? "-" : String.format("%.2f", pct(diff.seDiff())), diff.n());
+  }
+
+  private static String ratioText(Double v) {
+    return v == null ? "-" : String.format("%.2f", v);
   }
 
   private double degradedRatio(LocalDate from, LocalDate to) {

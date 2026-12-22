@@ -344,7 +344,8 @@ public class AdviceToolkit {
       + "morning.detail.usClosed=true 는 판단 기준일 날짜의 미국 새 세션이 없었다(usDate < 기준일, 미국 휴장)는 뜻이며 '미국 장 마감 후' 가 아니다), "
       + "장중 점검(12:00 지수 대비 앞선 픽 비율 agreement·판정, 지수 방향 적중은 comment 에 따로 — agreementBasis EXCESS(2026-10-16~)·ABSOLUTE(그 전, 전일 대비 상승 비율)), "
       + "픽별 채점(진입·청산가, 수익률, 벤치마크 대비 초과수익, 상태 — excessEq 는 KOSPI200 구성 종목 중앙값 대비, 2026-12-21~ 채점분만), "
-      + "지수·섹터·추세 콜 채점(적중·Brier). baseDate 생략 시 가장 최근 판단. "
+      + "지수·섹터·추세 콜 채점(적중·Brier). callScores 의 subject INDEX 는 기준일 종가→청산일 종가, INDEX_OPEN(2026-12-22~)은 진입일 시가→청산일 종가다 — 같은 예측을 두 구간으로 채점한 것이라 합산·중복 집계하지 않는다(기존 적중률·Brier 는 INDEX 기준). "
+      + "baseDate 생략 시 가장 최근 판단. "
       + "'그 판단 맞았어?', '점검 결과는?' 에 쓴다. 채점은 청산일이 지나야 생긴다.")
   public Map<String, Object> adviceChecks(@ToolParam(required = false, description = "판단 기준일 yyyy-MM-dd. 생략하면 가장 최근") String baseDate, ToolContext context) {
     return support.run("adviceChecks", context, () -> {
@@ -512,13 +513,16 @@ public class AdviceToolkit {
     return items;
   }
 
-  @Tool(name = "performanceSummary", description = "최근 weeks 주(기본 8, 최대 52)의 판단 성과 요약: 변형별(LIVE 발행본·QUANT_TOPN 정량 섀도·LLM_NOMEM·LLM_NONEWS·LLM_TOOLS) 픽 수·적중률·"
+  @Tool(name = "performanceSummary", description = "최근 weeks 주(기본 8, 최대 52)의 판단 성과 요약: 변형별(LIVE 발행본·QUANT_TOPN 정량 섀도·LLM_NOMEM·LLM_NONEWS·LLM_TOOLS·LLM_AA·LLM_V12) 픽 수·적중률·"
       + "평균 초과수익±표준오차·후보군 평균·부가가치(픽−후보군), 국면 콜 적중률·Brier skill, 추세 전망 적중률, 아침 점검 적중률(임계 σ 기준별 byBasis), 확신 보정표. "
       + "LLM_TOOLS(2026-12-21~)는 도구를 쓰는 LLM 의 제외 판단 섀도다 — 픽 = 남긴 후보 전부(LONG 0.55)라 valueAdd 가 곧 '제외 효과'이고 방향 콜·근거·섹터는 없다. "
+      + "LLM_AA(2026-12-22~)는 LIVE 와 같은 입력·프롬프트의 재실행 섀도, LLM_V12(2026-12-22~)는 같은 입력에 advice-v12 프롬프트를 쓴 섀도다(비교 실험이 켜진 기간에만 있고, 비교는 pairs 로 읽는다). "
       + "같은 날 후보끼리는 독립이 아니므로 picks 가 많아도 판단 일수(advices)를 표본으로 읽는다. "
       + "기간 안에 가중치 세트가 바뀌었으면 변형마다 byWeightSet(세트별 픽 KPI)을 준다 — 다른 점수 규칙이 섞인 합계라 세트별로도 읽는다. "
       + "meanExcessEq·hitRateEq·eqPicks: Eq 는 KOSPI200 구성 종목 중앙값 대비(2026-12-21~ 채점분만, 그 전은 null) — 지수(시총가중) 대비 meanExcess 와 나란히 읽어 "
       + "대형주 쏠림 구간의 종목 선택 효과를 본다(eqPicks 가 picks 보다 작으면 일부 픽만의 값). "
+      + "pairs 는 같은 기준일끼리 짝지은 변형 차이(a-b, 비용 차감)로, LLM_AA-LIVE 가 재실행 잡음 기준선이고 표본은 짝지은 날 수(n)다 — seDiff·t 는 보유 구간 겹침을 무시하므로 ciLow~ciHigh 로 읽는다. "
+      + "quantSameK 는 변형 − 같은 수의 정량 상위 후보, regime.openBasis 는 같은 방향 콜을 진입일 시가 기준으로 채점한 값이다. "
       + "'봇 성적 어때?', '적중률은?' 에 쓴다. n(표본 수)이 작으면 반드시 그 사실을 함께 말한다.")
   public Map<String, Object> performanceSummary(@ToolParam(required = false, description = "최근 몇 주 (1~52, 기본 8)") Integer weeks, ToolContext context) {
     return support.run("performanceSummary", context, () -> {
@@ -570,7 +574,19 @@ public class AdviceToolkit {
       ToolJson.put(r, "hitRate", ToolJson.r4(regime.hitRate()));
       ToolJson.put(r, "meanBrier", ToolJson.r4(regime.meanBrier()));
       ToolJson.put(r, "brierSkill", ToolJson.r4(regime.brierSkill()));
+      // 2026-12-22: 진입일 시가 → 청산일 종가 기준 병행 채점(INDEX_OPEN). missing 은 시가 누락 등으로 채점하지 못한 콜 수
+      if (regime.openBasis() != null) {
+        Map<String, Object> open = ToolJson.obj();
+        open.put("calls", regime.openBasis().calls());
+        ToolJson.put(open, "hitRate", ToolJson.r4(regime.openBasis().hitRate()));
+        ToolJson.put(open, "meanBrier", ToolJson.r4(regime.openBasis().meanBrier()));
+        ToolJson.put(open, "brierSkill", ToolJson.r4(regime.openBasis().brierSkill()));
+        open.put("missing", regime.openBasis().missing());
+        r.put("openBasis", open);
+      }
       m.put("regime", r);
+      m.put("pairs", kpi.pairBlock(from, to, AdviceKind.DAILY, advisor.getHorizonDays()));
+      m.put("quantSameK", kpi.quantSameKBlock(from, to, AdviceKind.DAILY, advisor.getHorizonDays()));
       AdvisorKpiService.TrendSummary trend = kpi.trendSummary(AdviceVariant.LIVE, from, to);
       Map<String, Object> t = ToolJson.obj();
       t.put("calls", trend.calls());

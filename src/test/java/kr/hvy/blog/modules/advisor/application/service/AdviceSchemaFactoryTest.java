@@ -54,6 +54,42 @@ class AdviceSchemaFactoryTest {
     assertThat(sectorCode).as("섹터 코드가 없으면 자유 문자열").containsEntry("type", "string").doesNotContainKey("enum");
   }
 
+  @Test
+  @DisplayName("픽 확신도 격자를 안 주면 기존 격자와 같은 JSON 이다 (발행본 스키마 불변)")
+  void defaultGridKeepsSchemaJson() {
+    List<String> tickers = List.of("005930", "000660");
+    List<String> sectors = List.of("G2510");
+    List<String> news = List.of("N1", "N2");
+
+    assertThat(AdviceSchemaFactory.schemaJson(tickers, sectors, news))
+        .isEqualTo(AdviceSchemaFactory.schemaJson(tickers, sectors, news, AdviceSchemaFactory.CONVICTIONS))
+        .doesNotContain("\"0.45\"", "\"0.50\"");
+  }
+
+  @Test
+  @DisplayName("V12 격자는 픽 conviction enum 에만 들어가고 pUp·추세 전망 confidence 는 기존 격자 그대로다")
+  @SuppressWarnings("unchecked")
+  void v12GridAppliesToPickConvictionOnly() {
+    assertThat(AdviceSchemaFactory.CONVICTIONS_V12).startsWith("0.45", "0.50").endsWith(AdviceSchemaFactory.CONVICTIONS.toArray(String[]::new)).hasSize(10);
+    Map<String, Object> schema = AdviceSchemaFactory.schema(List.of("005930"), List.of("G2510"), List.of(), AdviceSchemaFactory.CONVICTIONS_V12);
+    assertStrict(schema);
+    Map<String, Object> props = (Map<String, Object>) schema.get("properties");
+
+    Map<String, Object> pick = (Map<String, Object>) ((Map<String, Object>) props.get("picks")).get("items");
+    assertThat(enumAt(pick, "conviction")).isEqualTo(AdviceSchemaFactory.CONVICTIONS_V12).contains("0.45");
+    assertThat(enumAt((Map<String, Object>) props.get("regime"), "pUp")).isEqualTo(AdviceSchemaFactory.CONVICTIONS).doesNotContain("0.45");
+    Map<String, Object> outlooks = (Map<String, Object>) ((Map<String, Object>) props.get("trendOutlook")).get("properties");
+    for (String index : List.of("kospi", "kosdaq")) {
+      assertThat(enumAt((Map<String, Object>) outlooks.get(index), "confidence")).as(index).isEqualTo(AdviceSchemaFactory.CONVICTIONS).doesNotContain("0.45");
+    }
+  }
+
+  /** 객체 스키마의 속성 enum 값 */
+  @SuppressWarnings("unchecked")
+  private static List<String> enumAt(Map<String, Object> object, String property) {
+    return (List<String>) ((Map<String, Object>) ((Map<String, Object>) object.get("properties")).get(property)).get("enum");
+  }
+
   @SuppressWarnings("unchecked")
   private static void assertStrict(Map<String, Object> node) {
     if ("object".equals(node.get("type"))) {

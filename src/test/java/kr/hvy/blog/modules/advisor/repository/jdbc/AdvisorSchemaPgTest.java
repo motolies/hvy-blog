@@ -215,6 +215,14 @@ class AdvisorSchemaPgTest {
     assertThat(adviceWriter.findByBaseDate(LocalDate.of(2026, 9, 11))).extracting(AdviceHeader::variant)
         .containsExactly(AdviceVariant.LIVE, AdviceVariant.QUANT_TOPN);
     assertThat(shadow).isNotEqualTo(adviceId);
+    // v12 비교 섀도의 기간 시작점: 그 종류·변형의 첫 기준일만 본다(다른 변형·종류는 무관, 없으면 empty)
+    assertThat(adviceWriter.firstVariantAdviceDate(AdviceKind.DAILY, AdviceVariant.LLM_V12)).isEmpty();
+    adviceWriter.insertHeader(header(runId, LocalDate.of(2026, 9, 15), AdviceVariant.LLM_V12));
+    adviceWriter.insertHeader(header(runId, LocalDate.of(2026, 9, 14), AdviceVariant.LLM_V12));
+    adviceWriter.insertHeader(header(runId, LocalDate.of(2026, 9, 10), AdviceVariant.LLM_AA));
+    assertThat(adviceWriter.firstVariantAdviceDate(AdviceKind.DAILY, AdviceVariant.LLM_V12)).contains(LocalDate.of(2026, 9, 14));
+    assertThat(adviceWriter.firstVariantAdviceDate(AdviceKind.DAILY, AdviceVariant.LLM_AA)).contains(LocalDate.of(2026, 9, 10));
+    assertThat(adviceWriter.firstVariantAdviceDate(AdviceKind.MORNING, AdviceVariant.LLM_V12)).isEmpty();
     assertThat(adviceWriter.findById(shadow).orElseThrow().memoryJson()).as("메모리 없는 헤더는 NULL 그대로(빈 맵이 아니다)").isNull();
 
     assertThat(adviceWriter.delete(adviceId)).isEqualTo(1);

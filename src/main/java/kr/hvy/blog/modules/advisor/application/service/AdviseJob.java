@@ -54,7 +54,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  * 게이트 → 채점·IC 증분(격리) → 시장 특징(합성 국면·테마 포함) → 스크리닝(활성 가중치, 픽 유니버스) → QUANT_TOPN·QUANT_TOPN_BROAD 섀도 저장 → 프롬프트(실적 블록·교훈은 표본 게이트 뒤,
  * recentOutcomes 확정 빈도표는 확정 노트 게이트 뒤 — 격리) → LLM 판단(strict 스키마) → 가드(정책 표 한도) → LIVE 저장(regime_json)(memory_json)·입력 스냅샷 → Slack 발행 →
  * (메모리가 하나라도 실렸고 nomem-weeks 창 안이면) LLM_NOMEM 섀도 → (뉴스가 실렸고 nonews-weeks 창 안이면) LLM_NONEWS 섀도
- * → (도구 섀도가 켜졌고 기준일이 오늘이면) LLM_TOOLS 섀도(ToolShadowRunner)
+ * → (advisor.shadow.v12-enabled 이고 각 변형의 기간 안이면) LLM_AA(v11 재실행)·LLM_V12(v12 프롬프트) 섀도 → (도구 섀도가 켜졌고 기준일이 오늘이면) LLM_TOOLS 섀도(ToolShadowRunner)
  * </pre>
  * 스크리닝·판단·저장은 실패하면 잡 전체가 FAILED(부분 추천 금지). 채점·노트·섀도·발행 실패는 격리되어 PARTIAL 로 남는다.
  * 매수 전용(advice-v9·advice-h20-v2, 2026-09-27): 가드 뒤 0픽은 관망이며 픽 0행 헤더로 저장·발행한다(FAILED 아님, 메타 abstain=true).
@@ -79,6 +79,10 @@ public class AdviseJob implements AdvisorJob {
    * 다른 패키지의 섀도 구현(ToolShadowRunner)도 같은 키를 쓰도록 공개한다
    */
   public static final String SHADOW_PROVIDER_MISMATCH = "shadowProviderMismatch";
+  /** v11 재실행 섀도(LLM_AA) 단계 이름 */
+  static final String SHADOW_AA = "SHADOW_AA";
+  /** v12 프롬프트 섀도(LLM_V12) 단계 이름 */
+  static final String SHADOW_V12 = "SHADOW_V12";
   /** 도구 섀도 단계 이름 */
   static final String SHADOW_TOOLS = "SHADOW_TOOLS";
   /** 근거 비율을 남기는 run 메타·guard_json 키 — 값은 {ratio, validated, zeroed, weightSetId} (EvidenceRatio, 기록 전용) */
@@ -357,8 +361,10 @@ public class AdviseJob implements AdvisorJob {
     // ⑤ 판단 (필수) → ⑥ 가드. 빈 판단이면 1회 다시 묻고, 두 번 다 비면 관망으로 바꾼다(judgeWithRetry)
     List<CandidateRow> included = candidates.subList(0, payload.candidatesIncluded());
     // M6: 합성 국면의 사전 등록 정책 표 한도를 가드가 기계 강제한다(LIVE·ADHOC·H20·LLM 섀도 모두 같은 표 — 섀도가 LIVE 와 한 요인만 다르게)
+    // 격자는 발행본 그대로(CONVICTIONS), 인용 조회표는 기록 전용이라 픽 결과를 바꾸지 않는다. 재요청도 같은 payload 라 같은 옵션을 쓴다
+    AdviceGuard.Options guardOptions = guardOptions(AdviceSchemaFactory.CONVICTIONS, payload);
     Judged judged = judgeWithRetry(execution, steps, kind, payload, schema, promptVersion,
-        response -> guard.validate(response, included, sectorContext, trendCodes, news, market.policy(), plan.bounds()));
+        response -> guard.validate(response, included, sectorContext, trendCodes, news, market.policy(), plan.bounds(), guardOptions));
     MarketJudgeClient.JudgeResult jr = judged.jr();
     AdviceGuard.Result guarded = judged.guarded();
     // guard_json = 가드 stats + 근거 비율(evidence). 관망 전환(judgeWithRetry) 결과에도 붙고, run 메타 guard 와 헤더 guard_json 이 같은 값이다
@@ -428,24 +434,42 @@ public class AdviseJob implements AdvisorJob {
     });
 
     // ⑨ 섀도 (격리). 요인 분리: NOMEM = 뉴스 그대로·메모리(recentOutcomes·lessons·scoreboard) 없음, NONEWS = 메모리 그대로·뉴스 없음 — LIVE 와 정확히 한 요인만 다르다.
-    // LLM 섀도는 한 번에 1개 원칙이라 DAILY 에만 둔다(H20 은 규칙형 QUANT_TOPN 만). 섀도가 LIVE 와 다른 공급자로 답하면 저장하지 않는다(saveLlmShadow)
+    // AA·V12 는 한 쌍이다: 둘 다 LIVE 와 같은 입력이고 AA 는 프롬프트까지 같아(표본 잡음 기준선) V12 − AA 가 v12(문구·픽 확신도 격자)의 효과가 된다.
+    // LLM 섀도는 DAILY 에만 둔다(H20 은 규칙형 QUANT_TOPN 만). 섀도가 LIVE 와 다른 공급자로 답하면 저장하지 않는다(saveLlmShadow)
     if (!plan.learningLoop()) {
       steps.skip("SHADOW_NOMEM", plan.skipReason());
       steps.skip("SHADOW_NONEWS", plan.skipReason());
+      steps.skip(SHADOW_AA, plan.skipReason());
+      steps.skip(SHADOW_V12, plan.skipReason());
       steps.skip(SHADOW_TOOLS, plan.skipReason());
       return;
     }
     if (memoryInjected && nomemShadowOpen(baseDate)) {
-      steps.run("SHADOW_NOMEM", () -> saveLlmShadow(AdviceVariant.LLM_NOMEM, execution, market, tagged, weightSet, sectorContext, decision,
-          null, List.of(), news, "shadowNomemAdviceId", null, jr.provider()));
+      steps.run("SHADOW_NOMEM", () -> saveLlmShadow(AdviceVariant.LLM_NOMEM, prompts.v11Spec(), execution, market, tagged, weightSet, sectorContext,
+          decision, null, List.of(), news, "shadowNomemAdviceId", null, jr.provider()));
     } else {
       steps.skip("SHADOW_NOMEM", memoryInjected ? "섀도 기간 종료" : "메모리 미주입");
     }
     if (news != null && nonewsShadowOpen(baseDate)) {
-      steps.run("SHADOW_NONEWS", () -> saveLlmShadow(AdviceVariant.LLM_NONEWS, execution, market, tagged, weightSet, sectorContext, decision,
-          promptScoreboard, activeLessons, null, "shadowNonewsAdviceId", outcomes, jr.provider()));
+      steps.run("SHADOW_NONEWS", () -> saveLlmShadow(AdviceVariant.LLM_NONEWS, prompts.v11Spec(), execution, market, tagged, weightSet, sectorContext,
+          decision, promptScoreboard, activeLessons, null, "shadowNonewsAdviceId", outcomes, jr.provider()));
     } else {
       steps.skip("SHADOW_NONEWS", news == null ? "뉴스 없음" : "뉴스 섀도 기간 종료");
+    }
+    // v12 비교 실험 한 쌍 — 입력은 LIVE 와 같고 spec 만 다르다. 한쪽이 저장되지 않아도 다른 쪽은 돌린다(날짜 대응은 KPI 가 양쪽 다 있는 날만 쓴다)
+    Optional<String> aaBlocked = v12PairBlocked(AdviceVariant.LLM_AA, properties.getShadow().getAaWeeks(), baseDate);
+    if (aaBlocked.isEmpty()) {
+      steps.run(SHADOW_AA, () -> saveLlmShadow(AdviceVariant.LLM_AA, prompts.v11Spec(), execution, market, tagged, weightSet, sectorContext, decision,
+          promptScoreboard, activeLessons, news, "shadowAaAdviceId", outcomes, jr.provider()));
+    } else {
+      steps.skip(SHADOW_AA, aaBlocked.get());
+    }
+    Optional<String> v12Blocked = v12PairBlocked(AdviceVariant.LLM_V12, properties.getShadow().getV12Weeks(), baseDate);
+    if (v12Blocked.isEmpty()) {
+      steps.run(SHADOW_V12, () -> saveLlmShadow(AdviceVariant.LLM_V12, prompts.v12Spec(), execution, market, tagged, weightSet, sectorContext, decision,
+          promptScoreboard, activeLessons, news, "shadowV12AdviceId", outcomes, jr.provider()));
+    } else {
+      steps.skip(SHADOW_V12, v12Blocked.get());
     }
     // ⑩ 도구 섀도(LLM_TOOLS, 2026-12-21) — 격리. LIVE 와 같은 입력·후보에서 도구로 "뺄 종목" 만 판단한다(ToolShadowRunner)
     runToolShadow(execution, steps, () -> new ToolShadowInput(baseDate, kind, plan.horizonDays(), payload, included, market, weightSet,
@@ -592,6 +616,31 @@ public class AdviseJob implements AdvisorJob {
   }
 
   /**
+   * v12 비교 실험 섀도(LLM_AA·LLM_V12)를 건너뛸 사유. 스위치(advisor.shadow.v12-enabled)가 꺼졌거나 그 변형의 첫 저장일부터 weeks 주가 지났으면 사유를,
+   * 돌려야 하면 empty 를 돌려준다. 첫 저장이 아직 없으면(오늘이 처음) 연다 — nomemShadowOpen 과 같은 형태이고 기간은 변형마다 따로 센다.
+   */
+  Optional<String> v12PairBlocked(AdviceVariant variant, int weeks, LocalDate baseDate) {
+    if (!properties.getShadow().isV12Enabled()) {
+      return Optional.of("v12 비교 섀도 꺼짐");
+    }
+    return adviceWriter.firstVariantAdviceDate(AdviceKind.DAILY, variant)
+        .filter(first -> baseDate.isAfter(first.plusWeeks(weeks)))
+        .map(first -> "섀도 기간 종료");
+  }
+
+  /**
+   * 가드 옵션: 픽 확신도 격자 + 실제 전송 payload 의 인용 조회표. 조회표는 기록 전용이므로 만들다 실패해도 판단을 막지 않고 대조 없이(null) 진행한다.
+   */
+  private AdviceGuard.Options guardOptions(List<String> pickConvictions, PromptPayload payload) {
+    try {
+      return new AdviceGuard.Options(pickConvictions, promptBuilder.citeIndex(payload));
+    } catch (RuntimeException e) {
+      log.warn("인용 조회표 생성 실패 — 시장·업종·테마 인용 대조 없이 진행한다", e);
+      return new AdviceGuard.Options(pickConvictions, null);
+    }
+  }
+
+  /**
    * 헤더 memory_json: 프롬프트에 실린 메모리 요약 {recentOutcomes: 행수, lessons: [id], scoreboard: bool}. 셋 다 없으면 null(주입 없음) — NOMEM 섀도도 null.
    */
   static Map<String, Object> memoryJson(Map<String, Object> recentOutcomes, List<LessonRow> lessons, Map<String, Object> scoreboard) {
@@ -648,27 +697,31 @@ public class AdviseJob implements AdvisorJob {
   }
 
   /**
-   * LLM 섀도 1회: 같은 시장·후보 입력에서 요인 하나만 바꿔 한 번 더 판단해 variant 로 저장한다 (발행 없음).
+   * LLM 섀도 1회: 같은 시장·후보에서 요인 하나만 바꿔 한 번 더 판단해 variant 로 저장한다 (발행 없음).
    * LLM_NOMEM 은 메모리(실적 블록·교훈·recentOutcomes) 없이·뉴스는 그대로, LLM_NONEWS 는 뉴스 없이·메모리는 그대로 — 각 섀도가 LIVE 와 정확히 한 요인만 달라야
    * (LIVE − 섀도) 가 그 요인의 가치가 된다. 헤더 memory_json 은 이 섀도에 실제로 실린 메모리로 적는다(NOMEM 은 null, NONEWS 는 LIVE 와 같은 값).
+   * LLM_AA·LLM_V12 는 입력이 LIVE 와 완전히 같다: AA 는 프롬프트까지 같은 재실행이라 (AA − LIVE) 가 표본 잡음이고, V12 는 프롬프트·픽 확신도 격자(spec)만 다르다.
    * <p>
    * 판단 주체도 그 "한 요인" 밖이어야 한다: 섀도 호출이 LIVE 와 다른 공급자로 답했으면(둘 다 알려져 있고 서로 다름 — 호출 사이의 폴백·차단 해제) 저장하지 않고
    * warn 로그와 메타만 남긴다. 호출은 이미 일어났으므로 사용량·비용은 기록한다. 어느 한쪽이라도 공급자 표시가 없으면(null) 비교할 수 없어 기존대로 저장한다.
    * <p>
    * 가드 뒤 빈 판단({@link AdviceCompleteness})이면 재요청 없이 저장하지 않고 {@link #SHADOW_INCOMPLETE} 메타에 사유만 남긴다(2026-12-21).
+   * <p>
+   * v12 격자에서 0.50 미만이라 제거된 픽(guard_json belowEven·removed)은 정상 판단이다 — 가드 제거율 PARTIAL 경보는 LIVE 경로에만 있어 섀도 제거는 run 상태를 바꾸지 않는다.
    *
+   * @param spec         시스템 프롬프트·버전·해시·픽 확신도 격자 묶음 (스키마 enum·가드 격자·기록 버전이 모두 여기서 온다)
    * @param liveProvider 이 run 의 LIVE 판단에 답한 공급자 (공급자 표시가 없으면 null)
    */
-  private void saveLlmShadow(AdviceVariant variant, AdvisorExecution execution, MarketFeatures market, ScreeningResult screened, WeightSet weightSet,
-      AdviceGuard.SectorContext sectorContext, AdvisorGateService.Decision decision, Map<String, Object> scoreboard, List<LessonRow> lessons,
-      NewsBlock news, String metadataKey, Map<String, Object> recentOutcomes, LlmProvider liveProvider) {
+  private void saveLlmShadow(AdviceVariant variant, ShadowSpec spec, AdvisorExecution execution, MarketFeatures market, ScreeningResult screened,
+      WeightSet weightSet, AdviceGuard.SectorContext sectorContext, AdvisorGateService.Decision decision, Map<String, Object> scoreboard,
+      List<LessonRow> lessons, NewsBlock news, String metadataKey, Map<String, Object> recentOutcomes, LlmProvider liveProvider) {
     if (adviceWriter.find(screened.baseDate(), AdviceKind.DAILY, variant).isPresent()) {
       return;
     }
     PromptPayload payload = promptBuilder.build(market, screened, scoreboard, lessons, weightSet.enabledWeights(), decision.quality(), news, recentOutcomes);
-    String schema = AdviceSchemaFactory.schemaJson(payload.candidateTickers(), payload.sectorCodes(), payload.newsIds());
-    MarketJudgeClient.JudgeResult jr = judge.judge(prompts.adviceSystem(), payload, schema);
-    execution.recordLlmUsage(jr.provider(), jr.model(), PromptResources.ADVICE_VERSION, jr.usage(), jr.reasoningTokens(), jr.cachedTokens());
+    String schema = AdviceSchemaFactory.schemaJson(payload.candidateTickers(), payload.sectorCodes(), payload.newsIds(), spec.pickConvictions());
+    MarketJudgeClient.JudgeResult jr = judge.judge(spec.system(), payload, schema);
+    execution.recordLlmUsage(jr.provider(), jr.model(), spec.version(), jr.usage(), jr.reasoningTokens(), jr.cachedTokens());
     if (liveProvider != null && jr.provider() != null && liveProvider != jr.provider()) {
       Object fallbackReason = jr.options() == null ? null : jr.options().get("fallbackReason");
       Map<String, Object> mismatch = new LinkedHashMap<>();
@@ -684,7 +737,8 @@ public class AdviseJob implements AdvisorJob {
     }
     List<CandidateRow> included = screened.candidates().subList(0, payload.candidatesIncluded());
     Map<String, MarketTrendCode> trendCodes = market.trendCodes();
-    AdviceGuard.Result guarded = guard.validate(jr.response(), included, sectorContext, trendCodes, news, market.policy());
+    AdviceGuard.Result guarded = guard.validate(jr.response(), included, sectorContext, trendCodes, news, market.policy(),
+        AdviceGuard.PickBounds.of(properties), guardOptions(spec.pickConvictions(), payload));
     List<String> incomplete = AdviceCompleteness.reasons(guarded);
     if (!incomplete.isEmpty()) {
       execution.putMetadata(SHADOW_INCOMPLETE + "." + variant.getCode(), incomplete);
@@ -698,13 +752,13 @@ public class AdviseJob implements AdvisorJob {
         .regimeRationale(guarded.rationale()).leadingSectors(guarded.sectors()).summary(guarded.summary())
         .trendKospi(trendCodes.get("0001")).trendKosdaq(trendCodes.get("1001")).trends(market.trends()).outlooks(guarded.outlooks())
         .dataAsOf(market.dataAsOf()).entryDate(market.entryDate()).exitDate(market.exitDate()).newsIds(payload.newsIds())
-        .promptVersion(PromptResources.ADVICE_VERSION).model(jr.model()).systemFingerprint(jr.responseId())
+        .promptVersion(spec.version()).model(jr.model()).systemFingerprint(jr.responseId())
         .weightSetId(screened.weightSetId()).activeLessonIds(lessons.stream().map(LessonRow::lessonId).toList())
         .dataQuality(decision.quality()).guard(guarded.stats()).memoryJson(memoryJson(recentOutcomes, lessons, scoreboard)).regime(market.regime()).build();
     long id = adviceWriter.insertHeader(header);
     adviceWriter.insertCandidates(id, included);
     adviceWriter.insertPicks(id, guarded.picks());
-    promptInputs.upsert(new PromptInputRow(execution.runId(), variant, PromptResources.ADVICE_VERSION, prompts.adviceSha256(),
+    promptInputs.upsert(new PromptInputRow(execution.runId(), variant, spec.version(), spec.sha256(),
         payload.json(), AdvisorJson.write(jr.options()), jr.rawText()));
     execution.putMetadata(metadataKey, id);
   }

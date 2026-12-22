@@ -371,6 +371,10 @@ advisor:
     quant-top-n: 7                # 정량 top-N 섀도(LLM 없음)
     nomem-weeks: 8                # 메모리 활성 후 메모리 없는 LLM 호출 병행 기간
     nonews-weeks: 8               # 뉴스가 실린 첫 판단부터 뉴스 없는 LLM 호출(LLM_NONEWS) 병행 기간 — 뉴스 가치 = LIVE − NONEWS
+    # advice-v12 비교 실험(2026-12-22): LLM_AA(v11 재실행)·LLM_V12 한 쌍을 함께 켠다 — A/A 없이 v12 만 돌리면 문구 효과와 표본 잡음을 가를 수 없어 비교가 성립하지 않는다
+    v12-enabled: ${ADVISOR_SHADOW_V12_ENABLED:false}
+    v12-weeks: 26                 # 첫 LLM_V12 저장일부터 병행 기간 — 문구 효과 = V12 − AA
+    aa-weeks: 26                  # 첫 LLM_AA 저장일부터 병행 기간 — 표본 잡음 = AA − LIVE
     tools:                        # 도구를 쓰는 LLM 섀도(LLM_TOOLS, 2026-12-21). LIVE 발행 뒤 격리 단계, 기준일이 오늘(KST)인 DAILY 만. 후보 중 "뺄 종목"만 판단
       enabled: ${ADVISOR_SHADOW_TOOLS_ENABLED:false}
       max-calls: 12               # 판단 1회의 도구 호출 총 상한

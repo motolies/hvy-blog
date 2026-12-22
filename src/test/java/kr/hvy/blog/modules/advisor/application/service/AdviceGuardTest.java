@@ -3,6 +3,7 @@ package kr.hvy.blog.modules.advisor.application.service;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -27,6 +28,7 @@ import org.springframework.mock.env.MockEnvironment;
 
 /**
  * 가드 규칙을 고정한다: 후보 밖·중복·근거 위조 제거, 확신 이산화, 매수 전용(AVOID 제거·0픽 관망 허용), 픽 상한, 인젝션 문자 제거, 추세 전망 폴백·모순 강등,
+ * 인용 판정 기록(stats.cited — 픽 결과 불변),
  * advice-v6 섹터 맥락(주도 섹터 consistent 전달·secCons=0/overheated LONG 확신 클램프).
  */
 class AdviceGuardTest {
@@ -338,6 +340,194 @@ class AdviceGuardTest {
     withoutPolicy.remove("policy");
     assertThat(withoutPolicy).isEqualTo(legacy.stats());
     assertThat(legacy.stats()).doesNotContainKey("policy");
+  }
+
+  @Test
+  @DisplayName("v12 격자: 0.45 픽은 제거되고 belowEven·제거 수에 남는다, 0.50 픽은 0.50 으로 유지, pUp 은 기존 격자(0.55 하한)")
+  void v12GridRemovesBelowEvenPicks() {
+    AdviceGuard.Options v12 = new AdviceGuard.Options(AdviceSchemaFactory.CONVICTIONS_V12, null);
+
+    AdviceGuard.Result result = guard.validate(lowConvictionResponse(), lowConvictionCandidates(), sectors, trends, null, null,
+        AdviceGuard.PickBounds.of(properties), v12);
+
+    assertThat(result.picks()).extracting(PickRow::ticker).containsExactly("000003", "000002");
+    assertThat(result.picks()).extracting(PickRow::conviction).containsExactly(0.60, 0.50);
+    assertThat(result.stats()).containsEntry("belowEven", 1).containsEntry("removed", 1).doesNotContainKey("clampedConviction")
+        .containsEntry("clampedPUp", 1);
+    assertThat(result.removed()).isEqualTo(1);
+    assertThat(result.pUp()).as("픽 격자는 pUp 에 번지지 않는다").isEqualTo(0.55);
+  }
+
+  @Test
+  @DisplayName("기본 격자(발행본): 0.45·0.50 픽은 기존처럼 0.55 로 스냅되고 제거되지 않는다 — belowEven 없음")
+  void defaultGridSnapsLowConviction() {
+    AdviceGuard.Result result = guard.validate(lowConvictionResponse(), lowConvictionCandidates(), sectors, trends);
+
+    assertThat(result.picks()).hasSize(3);
+    assertThat(result.picks()).extracting(PickRow::conviction).containsExactly(0.60, 0.55, 0.55);
+    assertThat(result.stats()).containsEntry("clampedConviction", 2).containsEntry("removed", 0).doesNotContainKey("belowEven");
+  }
+
+  /** 전송 페이로드에서 만든 조회표 흉내: 테마 5 의 rsEq60 과 코스피 r60 은 열은 있는데 값이 null(NaN) */
+  private static final Map<String, Double> CITE_INDEX = Map.of("theme.5.rsEq20", 0.0251, "theme.5.rsEq60", Double.NaN, "sectors.G2510.rs20", 0.0456,
+      "market.index.0001.r5", -0.0113, "market.index.0001.r60", Double.NaN, "market.flow.KOSPI.frgn5", -4100.0);
+
+  @Test
+  @DisplayName("인용 판정 ①: 해당 종목 r20 이 허용오차 안이면 match, 시장·업종·테마도 조회표와 맞으면 match")
+  void citedMatch() {
+    AdviceGuard.Result result = citedResult(CITE_INDEX, cite("r20", 0.0815), cite("theme.5.rsEq20", 0.0251), cite("sectors.G2510.rs20", 0.0456),
+        cite("market.index.0001.r5", -0.0113), cite("market.flow.KOSPI.frgn5", -4100));
+
+    assertThat(result.picks()).hasSize(1);
+    assertThat(cited(result)).isEqualTo(expected(Map.of("match", 5, "total", 5), "3"));
+  }
+
+  @Test
+  @DisplayName("인용 판정 ②: 다른 종목의 수급 수치는 기존대로 픽 폐기 + mismatchCandidate, 같은 테마의 잘못된 rsEq20 은 픽 유지 + mismatchContext")
+  void citedMismatch() {
+    AdviceGuard.Result otherStock = citedResult(CITE_INDEX, cite("frgnFlow", 0.03));
+    assertThat(otherStock.picks()).isEmpty();
+    assertThat(otherStock.removed()).isEqualTo(1);
+    assertThat(otherStock.stats()).containsEntry("citedMismatch", 1);
+    assertThat(cited(otherStock)).isEqualTo(expected(Map.of("mismatchCandidate", 1, "total", 1), "1"));
+
+    AdviceGuard.Result wrongTheme = citedResult(CITE_INDEX, cite("theme.5.rsEq20", 0.09));
+    assertThat(wrongTheme.picks()).hasSize(1);
+    assertThat(wrongTheme.picks().getFirst().cited()).hasSize(1);
+    assertThat(wrongTheme.stats()).doesNotContainKey("citedMismatch");
+    assertThat(cited(wrongTheme)).isEqualTo(expected(Map.of("mismatchContext", 1, "total", 1), "1"));
+
+    // 폐기되는 픽도 첫 불일치에서 멈추지 않고 끝까지 센다 — citedMismatch 는 픽 기준 1, mismatchCandidate 는 인용 기준 2
+    AdviceGuard.Result twice = citedResult(CITE_INDEX, cite("frgnFlow", 0.03), cite("r20", 0.5), cite("per", 14.2));
+    assertThat(twice.stats()).containsEntry("citedMismatch", 1);
+    assertThat(cited(twice)).isEqualTo(expected(Map.of("mismatchCandidate", 2, "match", 1, "total", 3), "3"));
+  }
+
+  @Test
+  @DisplayName("인용 판정 ③: 입력에 없는 특징명·없는 코드·없는 열은 unknown, null 인 후보 열·조회표의 NaN 에 숫자를 인용하면 nullFeature")
+  void citedUnknownAndNullFeature() {
+    AdviceGuard.Result unknown = citedResult(CITE_INDEX, cite("roe", 0.2), cite("theme.9.rsEq20", 0.01), cite("sectors.G2510.xx", 0.0456),
+        cite("market.link.0001.SPX.xx", 1), cite("market.sigma5d.9999", 0.01), cite("market.index.9999.r5", 0.01));
+    assertThat(unknown.picks()).hasSize(1);
+    assertThat(cited(unknown)).isEqualTo(expected(Map.of("unknown", 6, "total", 6), "2"));
+
+    // 후보 fixture 에는 pbr·instFlow·rsIdx 가 없다(프롬프트 표에서 null)
+    AdviceGuard.Result nulls = citedResult(CITE_INDEX, cite("pbr", 1.2), cite("instFlow", 0.01), cite("rsIdx", 0.04), cite("theme.5.rsEq60", 0.01),
+        cite("market.index.0001.r60", 0.05));
+    assertThat(nulls.picks()).as("기록만 — 픽은 유지").hasSize(1);
+    assertThat(cited(nulls)).isEqualTo(expected(Map.of("nullFeature", 5, "total", 5), "5"));
+  }
+
+  @Test
+  @DisplayName("인용 판정 ④: 이름 규칙 밖이라 어느 행인지 모르는 시장·업종·테마 인용은 ambiguous — 그룹도 없다")
+  void citedAmbiguous() {
+    AdviceGuard.Result result = citedResult(CITE_INDEX, cite("kospiR5", 0.01), cite("rs20", 0.0456), cite("G2510.rs20", 0.0456), cite("섹터 강도", 1), cite(null, 1));
+
+    assertThat(result.picks()).hasSize(1);
+    assertThat(cited(result)).isEqualTo(expected(Map.of("ambiguous", 5, "total", 5), "0"));
+  }
+
+  @Test
+  @DisplayName("인용 판정 ④-2: 접두사는 맞지만 행 식별값이나 열이 빠진 이름은 ambiguous — 그룹은 이름대로 센다")
+  void citedMissingSegmentsAreAmbiguous() {
+    AdviceGuard.Result result = citedResult(CITE_INDEX, cite("sectors.rs20", 0.0456), cite("theme.rsEq20", 0.0251), cite("theme..rsEq20", 0.0251),
+        cite("market.r5", 0.01), cite("market.index.r5", 0.01), cite("market.link.0001.beta", 0.5), cite("market.sigma5d", 0.01));
+
+    assertThat(result.picks()).hasSize(1);
+    assertThat(cited(result)).isEqualTo(expected(Map.of("ambiguous", 7, "total", 7), "2"));
+  }
+
+  @Test
+  @DisplayName("인용 판정 ⑤: 빈 배열·null 은 emptyPicks 이고 그룹 0, 픽이 없으면 전부 0")
+  void citedEmpty() {
+    List<CandidateRow> candidates = List.of(candidate("000001", 0.01), candidate("000002", 0.02));
+    AdviceResponse response = citedResponse(List.of(pick("000001", null, "0.60", List.of()), pick("000002", null, "0.60", null)));
+    Map<String, Object> cited = cited(guard.validate(response, candidates, sectors, trends));
+    assertThat(cited).containsEntry("picks", 2).containsEntry("emptyPicks", 2).containsEntry("total", 0).containsEntry("groups", Map.of("0", 2));
+
+    assertThat(cited(guard.validate(citedResponse(List.of()), candidates, sectors, trends))).containsEntry("picks", 0).containsEntry("emptyPicks", 0)
+        .containsEntry("groups", Map.of());
+  }
+
+  @Test
+  @DisplayName("인용 판정 ⑥: r20+rsIdx 만 인용하면 가격 근거 한 그룹(값 일치 여부 무관), score 는 그룹에 넣지 않는다")
+  void citedGroups() {
+    assertThat(cited(citedResult(CITE_INDEX, cite("r20", 0.081), cite("rsIdx", 0.04)))).containsEntry("groups", Map.of("1", 1));
+    assertThat(cited(citedResult(CITE_INDEX, cite("score", 0.5)))).containsEntry("groups", Map.of("0", 1)).containsEntry("match", 1);
+    assertThat(AdviceGuard.CitedAudit.groupsOf(List.of(cite("r60", 0), cite("distHigh", 0), cite("frgnFlow", 0), cite("instFlow", 0), cite("tvRatio", 0),
+        cite("secCons", 0), cite("theme.5.rs20", 0), cite("sectors.G2510.rs5", 0), cite("vol20", 0), cite("per", 0), cite("market.global.SPX.r1", 0),
+        cite("score", 0)))).containsExactlyInAnyOrder(AdviceGuard.CitedGroup.values());
+  }
+
+  @Test
+  @DisplayName("citeIndex 가 null(발행 기본값)이면 후보 밖 이름은 전부 unverified — 후보 특징 판정은 그대로")
+  void citedUnverifiedWithoutIndex() {
+    assertThat(cited(citedResult(null, cite("r20", 0.081), cite("pbr", 1.2), cite("theme.5.rsEq20", 0.0251), cite("kospiR5", 0.01), cite("roe", 0.2))))
+        .isEqualTo(expected(Map.of("match", 1, "nullFeature", 1, "unverified", 3, "total", 5), "3"));
+  }
+
+  @Test
+  @DisplayName("기록 전용: 조회표가 있든 없든 픽·제거 수·나머지 stats 는 같다 (H20 픽 범위 포함)")
+  void citeIndexNeverChangesPicks() {
+    List<CandidateRow> candidates = List.of(candidate("000001", 0.01), candidate("000002", 0.02), candidate("000003", 0.03), candidate("000004", 0.04));
+    AdviceResponse response = citedResponse(List.of(
+        pick("000001", null, "0.80", List.of(cite("theme.5.rsEq20", 0.9), cite("pbr", 3))),
+        pick("000002", null, "0.70", List.of(cite("r20", 0.9))),
+        pick("000003", null, "0.60", List.of(cite("roe", 1), cite("kospiR5", 1))),
+        pick("000004", null, "0.65", List.of())));
+
+    for (AdviceGuard.PickBounds bounds : List.of(AdviceGuard.PickBounds.of(properties), new AdviceGuard.PickBounds(1, 2))) {
+      AdviceGuard.Result without = guard.validate(response, candidates, sectors, trends, null, null, bounds);
+      AdviceGuard.Result with = guard.validate(response, candidates, sectors, trends, null, null, bounds,
+          new AdviceGuard.Options(AdviceSchemaFactory.CONVICTIONS, CITE_INDEX));
+
+      assertThat(with.picks()).isEqualTo(without.picks()).extracting(PickRow::ticker).startsWith("000001", "000004").doesNotContain("000002");
+      assertThat(with.removed()).isEqualTo(without.removed()).isEqualTo(1);
+      Map<String, Object> a = new HashMap<>(with.stats());
+      Map<String, Object> b = new HashMap<>(without.stats());
+      a.remove("cited");
+      b.remove("cited");
+      assertThat(a).isEqualTo(b).containsEntry("citedMismatch", 1);
+    }
+  }
+
+  /** 005930(r20 0.081) 한 픽에 주어진 인용을 달아 검증한다 */
+  private AdviceGuard.Result citedResult(Map<String, Double> citeIndex, AdviceResponse.Cited... cited) {
+    return guard.validate(citedResponse(List.of(pick("005930", null, "0.60", List.of(cited)))), List.of(candidate("005930", 0.081)), sectors, trends, null, null,
+        AdviceGuard.PickBounds.of(properties), new AdviceGuard.Options(AdviceSchemaFactory.CONVICTIONS, citeIndex));
+  }
+
+  private AdviceResponse citedResponse(List<AdviceResponse.Pick> picks) {
+    return new AdviceResponse(new AdviceResponse.Regime("RISK_ON", "UP", "UP", "0.60", ""), outlook, List.of(), picks, "");
+  }
+
+  private static AdviceResponse.Cited cite(String name, double value) {
+    return new AdviceResponse.Cited(name, value);
+  }
+
+  /** 픽 1개짜리 stats.cited 기대값: 주어진 건수 외 판정은 전부 0, 그룹 수 groups 인 픽 1개 */
+  private static Map<String, Object> expected(Map<String, Integer> counts, String groups) {
+    Map<String, Object> m = new LinkedHashMap<>();
+    List.of("emptyPicks", "total", "match", "mismatchCandidate", "mismatchContext", "nullFeature", "unknown", "ambiguous", "unverified").forEach(k -> m.put(k, 0));
+    m.put("picks", 1);
+    m.putAll(counts);
+    m.put("groups", Map.of(groups, 1));
+    return m;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> cited(AdviceGuard.Result result) {
+    return (Map<String, Object>) result.stats().get("cited");
+  }
+
+  private static List<CandidateRow> lowConvictionCandidates() {
+    return List.of(candidate("000001", 0.01), candidate("000002", 0.02), candidate("000003", 0.03));
+  }
+
+  /** 확신 0.45·0.50·0.60 픽 3개, pUp 0.45 */
+  private AdviceResponse lowConvictionResponse() {
+    return new AdviceResponse(new AdviceResponse.Regime("NEUTRAL", "UP", "UP", "0.45", ""), outlook, List.of(),
+        List.of(pick("000001", null, "0.45", List.of()), pick("000002", null, "0.50", List.of()), pick("000003", null, "0.60", List.of())), "");
   }
 
   private static CandidateRow candidate(String ticker, double r20) {

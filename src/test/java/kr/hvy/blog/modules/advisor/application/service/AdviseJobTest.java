@@ -111,6 +111,12 @@ class AdviseJobTest {
   private IntFunction<String> replyOfCall = n -> llmReply;
   /** 스텁이 받은 프롬프트(호출 순) — 재요청의 시스템 프롬프트·payload 검증용 */
   private final List<Prompt> prompts = new java.util.concurrent.CopyOnWriteArrayList<>();
+  /** 판단 호출에 넘어간 응답 스키마 JSON(호출 순) — 픽 확신도 격자 검증용 */
+  private final List<String> schemas = new java.util.concurrent.CopyOnWriteArrayList<>();
+  /** 인용 조회표를 만든 payload(호출 순) — LIVE·섀도가 자기 payload 로 만드는지 검증용 */
+  private final List<kr.hvy.blog.modules.advisor.domain.model.PromptPayload> citePayloads = new java.util.concurrent.CopyOnWriteArrayList<>();
+  /** 인용 조회표 생성 실패 흉내 */
+  private boolean citeIndexFails;
   /** n번째(1부터) LLM 호출에 답한 공급자 — 기본은 공급자 표시 없음(null). 폴백 래퍼가 호출마다 다른 공급자로 답하는 상황을 흉내 낸다 */
   private IntFunction<LlmProvider> providerOfCall = n -> null;
   /** OpenAI 가 답한 호출에 실을 폴백 사유(래퍼가 싣는 llm.fallbackReason) */
@@ -133,8 +139,25 @@ class AdviseJobTest {
       }
       return new ChatResponse(List.of(new Generation(new AssistantMessage(replyOfCall.apply(call)))), metadata.build());
     };
-    job = new AdviseJob(properties, gate, icService, marketFeatures, screening, weightSets, new AdvicePromptBuilder(properties), new PromptResources(),
-        new MarketJudgeClient(ChatClient.create(stub), "judge-x"), adviceWriter, promptInputs, lessons, notifier, hookProvider, newsProvider,
+    AdvicePromptBuilder promptBuilder = new AdvicePromptBuilder(properties) {
+      @Override
+      public Map<String, Double> citeIndex(kr.hvy.blog.modules.advisor.domain.model.PromptPayload payload) {
+        citePayloads.add(payload);
+        if (citeIndexFails) {
+          throw new IllegalStateException("cite boom");
+        }
+        return super.citeIndex(payload);
+      }
+    };
+    MarketJudgeClient judge = new MarketJudgeClient(ChatClient.create(stub), "judge-x") {
+      @Override
+      public JudgeResult judge(String systemPrompt, kr.hvy.blog.modules.advisor.domain.model.PromptPayload payload, String schemaJson) {
+        schemas.add(schemaJson);
+        return super.judge(systemPrompt, payload, schemaJson);
+      }
+    };
+    job = new AdviseJob(properties, gate, icService, marketFeatures, screening, weightSets, promptBuilder, new PromptResources(),
+        judge, adviceWriter, promptInputs, lessons, notifier, hookProvider, newsProvider,
         recentOutcomes, toolProvider, tx);
     // 기존 흐름 단언(헤더 수·advice id 순서)은 BROAD 섀도 없이 본다 — 기본값 KOSPI200 의 BROAD 섀도는 kospi200AddsBroadShadow 가 따로 본다
     properties.setPickUniverse(PickUniverse.ALL);
@@ -491,6 +514,240 @@ class AdviseJobTest {
     verify(adviceWriter, org.mockito.Mockito.times(6)).insertHeader(headers.capture());
     assertThat(headers.getAllValues()).extracting(AdviceHeader::variant).containsExactly(
         AdviceVariant.QUANT_TOPN, AdviceVariant.LIVE, AdviceVariant.LLM_NOMEM, AdviceVariant.QUANT_TOPN, AdviceVariant.LIVE, AdviceVariant.LLM_NOMEM);
+  }
+
+  // ----- v12 비교 실험(2026-12-22): LLM_AA(v11 재실행)·LLM_V12 한 쌍 -----
+
+  /** 저장된 헤더 전부 (저장 순) */
+  private List<AdviceHeader> savedHeaders() {
+    ArgumentCaptor<AdviceHeader> headers = ArgumentCaptor.forClass(AdviceHeader.class);
+    verify(adviceWriter, org.mockito.Mockito.atLeastOnce()).insertHeader(headers.capture());
+    return headers.getAllValues();
+  }
+
+  /** 저장된 입력 스냅샷 전부 (저장 순) */
+  private List<kr.hvy.blog.modules.advisor.domain.model.PromptInputRow> savedInputs() {
+    ArgumentCaptor<kr.hvy.blog.modules.advisor.domain.model.PromptInputRow> inputs = ArgumentCaptor.forClass(kr.hvy.blog.modules.advisor.domain.model.PromptInputRow.class);
+    verify(promptInputs, org.mockito.Mockito.atLeastOnce()).upsert(inputs.capture());
+    return inputs.getAllValues();
+  }
+
+  @Test
+  @DisplayName("v12 비교: 기본(꺼짐)이면 SHADOW_AA·SHADOW_V12 를 건너뛰고, 켜도 LIVE 헤더·픽·발행은 꺼진 때와 같다")
+  void v12PairOffSkipsAndLiveIsUnchanged() {
+    AdvisorExecution off = execution();
+    job.execute(off);
+
+    assertThat(off.decideStatus()).isEqualTo(AdvisorStatus.SUCCESS);
+    assertThat(llmCalls.get()).as("LIVE 만").isEqualTo(1);
+    assertThat(off.metadata("skip.SHADOW_AA")).isEqualTo("v12 비교 섀도 꺼짐");
+    assertThat(off.metadata("skip.SHADOW_V12")).isEqualTo("v12 비교 섀도 꺼짐");
+    verify(adviceWriter, never()).firstVariantAdviceDate(any(), any());
+
+    properties.getShadow().setV12Enabled(true);
+    when(adviceWriter.insertHeader(any())).thenReturn(842L, 843L, 844L, 845L);
+    job.execute(execution());
+
+    List<AdviceHeader> live = savedHeaders().stream().filter(h -> h.variant() == AdviceVariant.LIVE).toList();
+    assertThat(live).hasSize(2);
+    assertThat(live.get(1)).as("LIVE 헤더는 섀도를 켜기 전과 같다").isEqualTo(live.get(0));
+    @SuppressWarnings("unchecked")
+    ArgumentCaptor<List<PickRow>> picks = ArgumentCaptor.forClass(List.class);
+    verify(adviceWriter, org.mockito.Mockito.times(2)).insertPicks(eq(843L), picks.capture());
+    assertThat(picks.getAllValues().get(1)).isEqualTo(picks.getAllValues().get(0)).hasSize(3);
+    ArgumentCaptor<SlackMessage> published = ArgumentCaptor.forClass(SlackMessage.class);
+    verify(notifier, org.mockito.Mockito.times(2)).publish(published.capture());
+    // SlackTableBlock 은 toString 이 없어 객체 해시만 지우고 비교한다(표 내용은 위 픽 동일성이 덮는다)
+    List<String> blocks = published.getAllValues().stream().map(m -> m.toBlocks().toString().replaceAll("SlackTableBlock@[0-9a-f]+", "SlackTableBlock")).toList();
+    assertThat(blocks.get(1)).isEqualTo(blocks.get(0));
+  }
+
+  @Test
+  @DisplayName("v12 비교: 켜면 LLM_AA·LLM_V12 를 LIVE 와 같은 입력으로 저장하고, 프롬프트·버전·sha·픽 격자만 spec 을 따른다(0.45 는 V12 스키마의 픽에만)")
+  void v12PairSavedWithOwnSpec() {
+    properties.getShadow().setV12Enabled(true);
+    properties.getNews().setEnabled(true);
+    when(newsFeatures.news(eq(base), any())).thenReturn(Optional.of(newsBlock()));
+    when(recentOutcomes.block(base)).thenReturn(Optional.of(outcomesBlock()));
+    when(adviceWriter.insertHeader(any())).thenReturn(842L, 843L, 844L, 845L, 846L, 847L);
+
+    AdvisorExecution execution = execution();
+    job.execute(execution);
+
+    assertThat(execution.decideStatus()).isEqualTo(AdvisorStatus.SUCCESS);
+    List<AdviceHeader> headers = savedHeaders();
+    assertThat(headers).extracting(AdviceHeader::variant).containsExactly(AdviceVariant.QUANT_TOPN, AdviceVariant.LIVE, AdviceVariant.LLM_NOMEM,
+        AdviceVariant.LLM_NONEWS, AdviceVariant.LLM_AA, AdviceVariant.LLM_V12);
+    assertThat(headers.subList(1, 6)).extracting(AdviceHeader::promptVersion)
+        .containsExactly("advice-v11", "advice-v11", "advice-v11", "advice-v11", "advice-v12");
+    AdviceHeader live = headers.get(1);
+    assertThat(headers.subList(4, 6)).allSatisfy(h -> {
+      assertThat(h.memoryJson()).as("메모리는 LIVE 와 같다").isNotNull().isEqualTo(live.memoryJson());
+      assertThat(h.newsIds()).isEqualTo(live.newsIds());
+    });
+    assertThat(execution.metadata("shadowAaAdviceId")).isEqualTo(846L);
+    assertThat(execution.metadata("shadowV12AdviceId")).isEqualTo(847L);
+
+    PromptResources resources = new PromptResources();
+    assertThat(resources.adviceV12Sha256()).as("v12 는 v11 사본이 아니다").isNotEqualTo(resources.adviceSha256());
+    List<kr.hvy.blog.modules.advisor.domain.model.PromptInputRow> inputs = savedInputs();
+    assertThat(inputs).hasSize(5);
+    assertThat(inputs.get(3)).satisfies(r -> {
+      assertThat(r.variant()).isEqualTo(AdviceVariant.LLM_AA);
+      assertThat(r.promptVersion()).isEqualTo("advice-v11");
+      assertThat(r.systemSha256()).isEqualTo(resources.adviceSha256());
+      assertThat(r.userPayload()).as("LIVE 와 같은 입력").isEqualTo(inputs.get(0).userPayload());
+    });
+    assertThat(inputs.get(4)).satisfies(r -> {
+      assertThat(r.variant()).isEqualTo(AdviceVariant.LLM_V12);
+      assertThat(r.promptVersion()).isEqualTo("advice-v12");
+      assertThat(r.systemSha256()).isEqualTo(resources.adviceV12Sha256());
+      assertThat(r.userPayload()).as("LIVE 와 같은 입력").isEqualTo(inputs.get(0).userPayload());
+    });
+    assertThat(prompts.subList(0, 4)).allSatisfy(p -> assertThat(p.getSystemMessage().getText()).isEqualTo(resources.adviceSystem()));
+    assertThat(prompts.get(4).getSystemMessage().getText()).isEqualTo(resources.adviceV12System());
+    assertThat(schemas).hasSize(5);
+    assertThat(schemas.subList(0, 4)).allSatisfy(s -> assertThat(s).doesNotContain("\"0.45\"", "\"0.50\""));
+    assertThat(schemas.get(3)).as("AA 스키마는 LIVE 와 같다").isEqualTo(schemas.get(0));
+    assertThat(schemas.get(4).split("\"0.45\"", -1)).as("픽 conviction 한 곳에만 — pUp·추세 confidence 는 기존 격자").hasSize(2);
+    assertThat(citePayloads).as("판단마다 자기 payload 로 인용 조회표를 만든다")
+        .extracting(kr.hvy.blog.modules.advisor.domain.model.PromptPayload::json)
+        .containsExactlyElementsOf(inputs.stream().map(kr.hvy.blog.modules.advisor.domain.model.PromptInputRow::userPayload).toList());
+  }
+
+  @Test
+  @DisplayName("v12 비교: 0.45 픽은 V12 에서만 제거(belowEven)되고 AA·LIVE 에서는 0.55 로 스냅된다 — 섀도의 높은 제거율은 PARTIAL 경보를 울리지 않는다")
+  void v12BelowEvenDoesNotAlert() {
+    properties.getShadow().setV12Enabled(true);
+    when(adviceWriter.insertHeader(any())).thenReturn(842L, 843L, 844L, 845L);
+    llmReply = REPLY.replace("\"conviction\":\"0.65\"", "\"conviction\":\"0.45\"").replace("\"conviction\":\"0.60\"", "\"conviction\":\"0.45\"");
+
+    AdvisorExecution execution = execution();
+    job.execute(execution);
+
+    assertThat(execution.decideStatus()).as("V12 제거율 67% 라도 SUCCESS").isEqualTo(AdvisorStatus.SUCCESS);
+    @SuppressWarnings("unchecked")
+    ArgumentCaptor<List<PickRow>> picks = ArgumentCaptor.forClass(List.class);
+    verify(adviceWriter, org.mockito.Mockito.times(4)).insertPicks(anyLong(), picks.capture());
+    assertThat(picks.getAllValues().get(1)).as("LIVE").extracting(PickRow::conviction).containsExactly(0.80, 0.55, 0.55);
+    assertThat(picks.getAllValues().get(2)).as("AA").isEqualTo(picks.getAllValues().get(1));
+    assertThat(picks.getAllValues().get(3)).as("V12").extracting(PickRow::ticker).containsExactly("T00");
+    assertThat(savedHeaders().get(3).guard()).containsEntry("belowEven", 2).containsEntry("removed", 2);
+    assertThat(savedHeaders().get(1).guard()).doesNotContainKey("belowEven");
+  }
+
+  @Test
+  @DisplayName("v12 비교: 변형마다 첫 저장일부터 자기 주 수가 지나면 '섀도 기간 종료' 로 건너뛴다 — 경계일은 열려 있고 한쪽이 끝나도 다른 쪽은 돈다")
+  void v12PairClosesAfterWeeks() {
+    properties.getShadow().setV12Enabled(true);
+    properties.getShadow().setAaWeeks(4);
+    properties.getShadow().setV12Weeks(8);
+    when(adviceWriter.firstVariantAdviceDate(AdviceKind.DAILY, AdviceVariant.LLM_AA)).thenReturn(Optional.of(base.minusWeeks(4).minusDays(1)));
+    when(adviceWriter.firstVariantAdviceDate(AdviceKind.DAILY, AdviceVariant.LLM_V12)).thenReturn(Optional.of(base.minusWeeks(8)));
+
+    AdvisorExecution execution = execution();
+    job.execute(execution);
+
+    assertThat(execution.metadata("skip.SHADOW_AA")).isEqualTo("섀도 기간 종료");
+    assertThat(execution.metadata("skip.SHADOW_V12")).as("창 경계일은 열려 있다").isNull();
+    assertThat(savedHeaders()).extracting(AdviceHeader::variant).containsExactly(AdviceVariant.QUANT_TOPN, AdviceVariant.LIVE, AdviceVariant.LLM_V12);
+
+    assertThat(job.v12PairBlocked(AdviceVariant.LLM_V12, 8, base.plusDays(1))).contains("섀도 기간 종료");
+    when(adviceWriter.firstVariantAdviceDate(AdviceKind.DAILY, AdviceVariant.LLM_AA)).thenReturn(Optional.empty());
+    assertThat(job.v12PairBlocked(AdviceVariant.LLM_AA, 4, base)).as("첫 저장 전이면 연다").isEmpty();
+  }
+
+  @Test
+  @DisplayName("v12 비교: AA 가 다른 공급자로 답하고 V12 가 빈 판단이면 둘 다 저장하지 않고 사유를 각각 메타에 남긴다 — AA 미저장이 V12 호출을 막지 않는다")
+  void v12PairNotSavedOnMismatchOrIncomplete() {
+    properties.getShadow().setV12Enabled(true);
+    providerOfCall = n -> n == 2 ? LlmProvider.OPENAI : LlmProvider.CLAUDE;   // ① LIVE ② AA(폴백) ③ V12
+    replyOfCall = n -> n == 3 ? EMPTY_REPLY : REPLY;
+
+    AdvisorExecution execution = execution();
+    job.execute(execution);
+
+    assertThat(execution.decideStatus()).isEqualTo(AdvisorStatus.SUCCESS);
+    assertThat(llmCalls.get()).isEqualTo(3);
+    assertThat(savedHeaders()).extracting(AdviceHeader::variant).containsExactly(AdviceVariant.QUANT_TOPN, AdviceVariant.LIVE);
+    assertThat(savedInputs()).hasSize(1);
+    assertThat(execution.metadata(AdviseJob.SHADOW_PROVIDER_MISMATCH + ".LLM_AA")).isEqualTo(Map.of("live", "CLAUDE", "shadow", "OPENAI"));
+    assertThat(execution.metadata(AdviseJob.SHADOW_INCOMPLETE + ".LLM_V12")).isEqualTo(List.of("summary", "rationale", "thesis:T00", "risk:T00"));
+    assertThat(execution.metadata("shadowAaAdviceId")).isNull();
+    assertThat(execution.metadata("shadowV12AdviceId")).isNull();
+  }
+
+  @Test
+  @DisplayName("v12 비교: AA 호출이 예외로 죽어도 격리되어 V12 는 저장되고 run 은 PARTIAL — LIVE 는 이미 발행됐다")
+  void v12StillRunsWhenAaFails() {
+    properties.getShadow().setV12Enabled(true);
+    replyOfCall = n -> {
+      if (n == 2) {
+        throw new IllegalStateException("aa boom");
+      }
+      return REPLY;
+    };
+
+    AdvisorExecution execution = execution();
+    job.execute(execution);
+
+    assertThat(execution.decideStatus()).isEqualTo(AdvisorStatus.PARTIAL);
+    assertThat(execution.failures()).extracting(AdvisorExecution.Failure::target).containsExactly("STEP:SHADOW_AA");
+    assertThat(savedHeaders()).extracting(AdviceHeader::variant).containsExactly(AdviceVariant.QUANT_TOPN, AdviceVariant.LIVE, AdviceVariant.LLM_V12);
+    verify(adviceWriter).markPublished(eq(843L), any());
+  }
+
+  @Test
+  @DisplayName("v12 비교: 수시 판단(ADHOC)은 스위치가 켜져 있어도 두 섀도를 돌리지 않는다")
+  void v12PairSkippedForAdhoc() {
+    properties.getShadow().setV12Enabled(true);
+    AdvisorExecution execution = adhocExecution();
+    new AdhocAdviseJob(job).execute(execution);
+
+    assertThat(llmCalls.get()).isEqualTo(1);
+    assertThat(execution.metadata("skip.SHADOW_AA")).isEqualTo(AdviseJob.ADHOC_SKIP);
+    assertThat(execution.metadata("skip.SHADOW_V12")).isEqualTo(AdviseJob.ADHOC_SKIP);
+  }
+
+  @Test
+  @DisplayName("인용 조회표 생성이 실패해도 LIVE 판단·픽·발행은 그대로다(기록 전용)")
+  void citeIndexFailureDoesNotBreakLive() {
+    citeIndexFails = true;
+    AdvisorExecution execution = execution();
+    job.execute(execution);
+
+    assertThat(execution.decideStatus()).isEqualTo(AdvisorStatus.SUCCESS);
+    assertThat(citePayloads).hasSize(1);
+    @SuppressWarnings("unchecked")
+    ArgumentCaptor<List<PickRow>> picks = ArgumentCaptor.forClass(List.class);
+    verify(adviceWriter).insertPicks(eq(843L), picks.capture());
+    assertThat(picks.getValue()).extracting(PickRow::ticker).containsExactly("T00", "T01", "T02");
+    verify(notifier).publish(any(SlackMessage.class));
+  }
+
+  @Test
+  @DisplayName("통합: LIVE guard_json.cited 에 시장·업종 인용이 전송 payload 와 대조한 판정으로 남고(unverified 0), 불일치·출처 불명이 있어도 LIVE 픽은 그대로다")
+  void liveGuardRecordsCitedVerdicts() {
+    // T01 의 빈 인용을 시장·업종 인용 4건으로 바꾼다: 일치 2, 값 불일치 1(rs5 실제 0.0123), 형식 밖 이름 1
+    llmReply = REPLY.replace("추세가 살아났다\",\"risk\":\"수급 반전 시 되돌림 가능\",\"citedFeatures\":[]",
+        "추세가 살아났다\",\"risk\":\"수급 반전 시 되돌림 가능\",\"citedFeatures\":[{\"name\":\"market.index.0001.r5\",\"value\":-0.0113},"
+            + "{\"name\":\"sectors.G2510.rs20\",\"value\":0.0456},{\"name\":\"sectors.G2510.rs5\",\"value\":0.5},{\"name\":\"kospiR5\",\"value\":-0.0113}]");
+    assertThat(llmReply).isNotEqualTo(REPLY);
+
+    AdvisorExecution execution = execution();
+    job.execute(execution);
+
+    assertThat(execution.decideStatus()).isEqualTo(AdvisorStatus.SUCCESS);
+    AdviceHeader live = savedHeaders().get(1);
+    assertThat(live.variant()).isEqualTo(AdviceVariant.LIVE);
+    assertThat(live.guard().get("cited")).isEqualTo(Map.ofEntries(Map.entry("picks", 3), Map.entry("emptyPicks", 1), Map.entry("total", 5),
+        Map.entry("match", 3), Map.entry("mismatchCandidate", 0), Map.entry("mismatchContext", 1), Map.entry("nullFeature", 0), Map.entry("unknown", 0),
+        Map.entry("ambiguous", 1), Map.entry("unverified", 0), Map.entry("groups", Map.of("0", 1, "1", 1, "2", 1))));
+    @SuppressWarnings("unchecked")
+    ArgumentCaptor<List<PickRow>> picks = ArgumentCaptor.forClass(List.class);
+    verify(adviceWriter).insertPicks(eq(843L), picks.capture());
+    assertThat(picks.getValue()).as("기록 전용 — 픽·확신도는 인용이 없던 응답과 같다").extracting(PickRow::ticker).containsExactly("T00", "T01", "T02");
+    assertThat(picks.getValue()).extracting(PickRow::conviction).containsExactly(0.80, 0.65, 0.60);
   }
 
   private AdvisorExecution adhocExecution() {

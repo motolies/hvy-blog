@@ -5,6 +5,7 @@
 - 2026-09-25 갱신(M1~M8 멀티 호라이즌·아침 재판정·KOSPI200·채팅 도구·국면 정책·H20·H60/H180): 잡 스케줄 §1, 종류·변형·호라이즌 §1.10, 사전 등록 판정 목록 §8, 배포 절차 §10.1, 알려진 한계 §10.2, 채팅 도구 18종 §11.2. 원인 측정 SQL(M0)은 `claudedocs/advisor-m0-measurements.md`.
 - 2026-09-27 갱신(매수 전용 판단·0픽 관망·Slack table 블록·regime-policy-v2): §1.11, 정책 표 v2 §1.7, 사전 등록 창 재시작 §8, KPI 관망 지표 §7.
 - 2026-12-21 갱신(판단 품질 개선 — 빈 판단 차단·근거 비율·가중치 주간 변동 상한·국면별 IC·동일가중 벤치·도구 섀도 LLM_TOOLS): §15. 변형 표 §1.10, 설정 §2, 알림 §6, KPI §7, 가중치·룩어헤드 §8, 배포 §15.7, 미확인 §15.8.
+- 2026-12-22 갱신(advice-v12 비교 실험 — 섀도 LLM_AA·LLM_V12, 변형 간 날짜 대응 비교 `pairs`, 인용 판정 `guard_json.cited`, 지수 시가 기준 병행 채점 `INDEX_OPEN`): §16. 변형 표 §1.10, 설정 §2, 채점 §7, 배포·채우기·롤백 §16.6, 한계 §16.7.
 - **투자 자문이 아니다.** 개인 실험이며 모든 Slack 메시지에 면책 문구가 고정된다.
 
 ## 1. 한 바퀴 (선순환)
@@ -37,7 +38,7 @@
 | 시각(KST) | 잡 | 내용 |
 |---|---|---|
 | 18:30 평일 | stock DAILY | 일봉·지표 수집 (advisor 의 입력) |
-| 19:30~19:55 5분 간격 | **ADVISE** | 게이트(DAILY 완료·PRICE/DERIVED OK) → 채점·IC 증분 → 시장 특징(지수·수급·해외·섹터·σ + **규칙 추세·관측 기준일·적용 구간**) → 정량 스크리닝(KOSPI 유니버스 `advisor.markets` ≈ 수백 → 컷 → 후보 30, 섹터당 ≤4) → 근거 비율 기록(§15.2) → 정량 top-N 섀도 → 프롬프트(recentOutcomes 확정 빈도표는 확정 노트 ≥10 이면, 실적 블록·교훈은 300 게이트 뒤) → LLM 판단(strict JSON, 후보 enum) → 가드 → 빈 판단이면 1회 재요청, 그래도 비면 관망(§15.1) → 저장(`memory_json`)·입력 스냅샷 → **#hvy-advisor 발행** → (메모리가 하나라도 실렸고 `nomem-weeks` 창 안이면) 메모리 없는 LLM 섀도 → 뉴스 없는 섀도(조건) → 도구 섀도 LLM_TOOLS(켜져 있고 기준일이 오늘일 때, §15.6) |
+| 19:30~19:55 5분 간격 | **ADVISE** | 게이트(DAILY 완료·PRICE/DERIVED OK) → 채점·IC 증분 → 시장 특징(지수·수급·해외·섹터·σ + **규칙 추세·관측 기준일·적용 구간**) → 정량 스크리닝(KOSPI 유니버스 `advisor.markets` ≈ 수백 → 컷 → 후보 30, 섹터당 ≤4) → 근거 비율 기록(§15.2) → 정량 top-N 섀도 → 프롬프트(recentOutcomes 확정 빈도표는 확정 노트 ≥10 이면, 실적 블록·교훈은 300 게이트 뒤) → LLM 판단(strict JSON, 후보 enum) → 가드 → 빈 판단이면 1회 재요청, 그래도 비면 관망(§15.1) → 저장(`memory_json`)·입력 스냅샷 → **#hvy-advisor 발행** → (메모리가 하나라도 실렸고 `nomem-weeks` 창 안이면) 메모리 없는 LLM 섀도 → 뉴스 없는 섀도(조건) → v12 비교 섀도 LLM_AA·LLM_V12(켜져 있고 기간 안일 때, §16.1) → 도구 섀도 LLM_TOOLS(켜져 있고 기준일이 오늘일 때, §15.6) |
 | 07:30 평일 | **MORNING_CHECK** | 06:30 해외 수집 뒤·09:00 개장 전. 밤사이 미국 마감 수익률 × 기준일 β(주 심볼)로 **예상 갭**을 계산해 직전 판단의 지수 방향을 유지/강화/주의 판정(규칙 기반, LLM 없음, 원 판단 불변). `tb_advisor_morning_check` 1행 + Slack 짧은 보고. h=1 채점에서 D+1 시가 갭과 대조(`MORNING`) |
 | 12:00 평일 | **INTRADAY** | 직전 영업일 판단을 KIS 현재가로 대조해 일치율·판정을 보고하고, 픽마다 시가 대비·지수 대비 초과·z 를 재 결정론 분류(ON_TRACK·MARKET_DRAG·IDIOSYNCRATIC·OVERSHOOT·FLAT) + assist 회고 1회를 `tb_advisor_pick_note` 에 남긴다(note-v1, §1.6). T+5 채점이 CONFIRMED/REFUTED 로 확정하고, 다음 판단 프롬프트에는 **확정 빈도표(recentOutcomes)만** 들어간다(회고 문장은 기록·보고용) |
 | 08:00 일요일 | **WEEKLY_REVIEW** | 확정 재채점 → IC 가중치 세트(n_eff 게이트, 주간 변동 상한 §15.3) → 교훈(누적 픽 게이트) → 동결 입력 재실행 Jaccard → 주간 보고 → 보존 정리(프롬프트 스냅샷·도구 호출 기록, `advisor.retention-days` 180일, 메타 `promptInputsDeleted`·`toolCallsDeleted`) |
@@ -233,7 +234,7 @@ M1~M8 은 브랜치 스택 한 줄이다: `e9dc4f2`(M1) → `07dd2d2`(M2) → `3
 
 | 종류 `advice_kind` | 잡 | 호라이즌 `horizon_days` | 저장되는 변형 | 채점 창(ScoreJob) | KPI·300 게이트·교훈·IC |
 |---|---|---|---|---|---|
-| DAILY | ADVISE 19:30 | 5 | LIVE · QUANT_TOPN · QUANT_TOPN_BROAD(M3) · LLM_NOMEM(조건) · LLM_NONEWS(조건) · LLM_TOOLS(조건, §15.6) | 5 + 진단 1·20 | ○ (전부 DAILY 기준) |
+| DAILY | ADVISE 19:30 | 5 | LIVE · QUANT_TOPN · QUANT_TOPN_BROAD(M3) · LLM_NOMEM(조건) · LLM_NONEWS(조건) · LLM_AA·LLM_V12(조건, §16.1) · LLM_TOOLS(조건, §15.6) | 5 + 진단 1·20 | ○ (전부 DAILY 기준) |
 | MORNING | MORNING_ADVISE 07:40 | 5 (저녁과 같은 창) | LIVE | 5 + 진단 1·20 | MORNING−DAILY 대응 KPI 만(`/scores/morning-vs-daily`) |
 | ADHOC | ADVISE_ADHOC (채팅) | 5 | LIVE | 없음 | × (전부 제외) |
 | H20 | ADVISE_H20 금 20:10 | 20 | LIVE · QUANT_TOPN(kind=H20) | 20 | `/scores/summary?kind=H20&horizon=20` |
@@ -248,6 +249,8 @@ M1~M8 은 브랜치 스택 한 줄이다: `e9dc4f2`(M1) → `07dd2d2`(M2) → `3
 | LLM_NOMEM | 메모리 없는 LLM 섀도. 첫 메모리 주입부터 `shadow.nomem-weeks`(8) 동안만 | LLM |
 | LLM_NONEWS | 뉴스 없는 LLM 섀도. 뉴스 on 뒤 `shadow.nonews-weeks`(8) 동안만 | LLM |
 | LLM_TOOLS | 도구를 쓰는 LLM 의 제외 판단 섀도(2026-12-21). LIVE 와 같은 후보에서 "뺄 종목" 만 고르고 남긴 후보 전부를 LONG·확신 0.55 픽으로 저장한다 — `valueAdd` 가 곧 제외 효과. `shadow.tools.enabled` 이고 기준일이 오늘인 DAILY 만(§15.6) | LLM + KIS |
+| LLM_AA | LIVE 와 같은 입력·같은 프롬프트(advice-v11)의 재실행 섀도(2026-12-22). AA − LIVE 가 표본 잡음 기준선. `shadow.v12-enabled` 이고 첫 저장일부터 `shadow.aa-weeks`(26) 동안만(§16.1) | LLM |
+| LLM_V12 | LIVE 와 같은 입력에 advice-v12 프롬프트를 쓴 섀도(2026-12-22). V12 − AA 가 문구 효과. `shadow.v12-enabled` 이고 첫 저장일부터 `shadow.v12-weeks`(26) 동안만(§16.1) | LLM |
 
 **M1 kind 안전화.** `AdviceKind` enum 을 도입했다(code==상수명). 종류 없이 조회하던 곳에 전부 kind 를 명시했다.
 
@@ -428,6 +431,8 @@ MCP 2차 점검(17건)에서 남은 결함을 고쳤다. 판정·조치 전체�
 | `advisor.shadow.reproducibility-runs` | 3 | 주간 재현성 재실행 횟수(0 이면 끔) |
 | `advisor.ic.max-multiplier-step` | 0.25 | 주간 WEEKLY 세트에서 시그널 배수가 직전 활성 세트 대비 움직일 수 있는 최대 폭(2026-12-21, §15.3). 0 이면 끔. BACKFILL 은 미적용. **0.25 는 검증하지 않은 초기값** |
 | `advisor.gate.evidence-min` | null (yml 주석) | 근거 비율 하한(2026-12-21, §15.2). **기록 전용** — 값을 넣어도 어떤 분기에도 쓰지 않고 기동 로그에 "기록만" INFO 를 남긴다 |
+| `advisor.shadow.v12-enabled` | `${ADVISOR_SHADOW_V12_ENABLED:false}` | v12 비교 실험 스위치(2026-12-22, §16.1). LLM_AA·LLM_V12 를 함께 켠다. 꺼져 있으면 SHADOW_AA·SHADOW_V12 단계 SKIPPED |
+| `advisor.shadow.v12-weeks` / `aa-weeks` | 26 / 26 | 각 변형의 첫 저장일부터 병행하는 주 수(변형마다 따로 센다) |
 | `advisor.shadow.tools.enabled` | `${ADVISOR_SHADOW_TOOLS_ENABLED:false}` | 도구 섀도 LLM_TOOLS(2026-12-21, §15.6). 꺼져 있으면 SHADOW_TOOLS 단계 SKIPPED |
 | `advisor.shadow.tools.max-calls` / `max-calls-per-tool` / `deadline-seconds` | 12 / 6 / 240 | 판단 1회의 도구 호출 총 상한 / 도구 1종 상한 / 소프트 마감(초) |
 | `advisor.shadow.tools.names` | `[marketStats, corporateEvents, investOpinions, loanTransactions]` | LLM 에 줄 도구(기동 시 이 4개의 부분집합인지 검증). KIS 신규 API 실측 전에는 `[marketStats, corporateEvents]` 로 둔다(§15.7). KIS 미설정이면 KIS 도구 2종은 자동으로 빠진다 |
@@ -524,6 +529,7 @@ SELECT pg_cancel_backend(<pid>);   -- 끊긴 단계는 FAILED 로 격리되고 �
 - 판단 단위 격리(`ScoreJob`): 판단 1건의 채점이 실패하면 그 판단만 부분 실패 `SCORE:<adviceId>`(run PARTIAL)로 남기고 다음 판단을 계속한다 — 한 건이 이후 채점·노트 확정·스코어보드를 매일 막지 않게. 한 판단의 후보·콜 채점은 모두 계산한 뒤 한 트랜잭션으로 저장한다(`AdviceScoringService.score`, DB 만): 미채점 탐색이 후보 채점 행의 NOT EXISTS 라 후보만 커밋되고 콜이 실패하면 콜 채점이 다시 시도되지 않던 결함을 막는다. 실패한 판단은 아무 행도 남지 않아 다음 run 이 다시 집고, 저장은 키 기준 upsert 라 멱등이다.
 - 국면: close-to-close, 밴드 = 0.5×σ_1d×√h(직전 60일; h=5 면 σ_5d — 2026-09-13 이전엔 √5 고정이라 진단 h=1·20 밴드가 틀렸다), 밴드 안 NEUTRAL, Brier 는 부호 기준. 섹터: 업종 지수 있으면 종가, 없으면 MV 동일가중, 시장 대비 초과 >0. **SECTOR 콜은 `leading_sectors[].consistent`(advice-v6) 로 나눠 consistent=true/false 적중률을 따로 본다** — v6 효과는 전환일(첫 v6 LIVE, 2026-09-2x) 전후 SECTOR 적중률·LIVE valueAdd 로 재고, 8주 뒤 n≈120(se≈4.5pp) 에서 분할 차이를 읽는다.
 - **아침 점검(advice-v3, h=1 패스만, subject_type `MORNING`)**: predicted=지수별 판정(REINFORCE/HOLD/CAUTION), actual=D+1 시가 갭 `open(D+1)/close(D)−1`, band=임계, actual_dir=|갭|<임계 NEUTRAL 아니면 부호. hit: HOLD 는 |갭|<임계, REINFORCE·CAUTION 은 예상 갭과 부호 일치. 예상 갭이 없던 지수(미국 휴장·β 결손)는 MISSING. 픽 채점은 D+1 시가 진입이라 야간 갭이 픽에는 빠지고 INDEX 콜(close→close)에는 들어간다는 비대칭을 이 행이 설명해 준다(INDEX 를 open(D+1)→close 로 바꾸는 규약 변경은 6개월 뒤 갭 기여도를 본 뒤).
+- **지수 시가 기준 병행(2026-12-22, `INDEX_OPEN`, §16.5)**: 같은 예측을 진입일 시가 → 청산일 종가로 한 번 더 채점한다. INDEX 규약과 기존 시계열은 그대로이고, 두 행은 같은 예측이라 합산하지 않는다.
 - **추세 전망(advice-v2, h=20 패스만, `tb_advisor_call_score` subject_type)**: `TREND` predicted=persist 버킷, actual_dir=실현 버킷(확정 라벨이 판단 때 동결한 라벨과 처음 달라진 거래일 오프셋 1~5 → WITHIN_5D, 6~20 → ABOUT_20D, 없음 → BEYOND_20D), hit=일치, **Brier=(confidence−1[hit])² 적중 기준(INDEX 의 부호 기준과 섞지 않는다)**, event_date=전환일. `TREND_INV` predicted=무효화 타입, actual_dir=FIRED|QUIET, hit=전환·발동이 둘 다 없거나 둘 다 있고 ±tolerance 안(조기 신호로 작동), NONE 은 MISSING. 정답은 `TrendSql` 로 결정론이라 LLM 선택과 무관하다. **첫 행은 20영업일 뒤, 4주간 적중률을 판정하지 않는다.** TREND 는 픽 진입·청산과 무관한 서술 검증용이며 교훈 evidence·보정 표·가중치에 쓰지 않는다.
 - **동일가중 벤치(2026-12-21, §15.5)**: 후보 채점 행에 `bench_eq_ret`(기준일 시점 KOSPI200 구성 종목의 같은 구간 수익률 중앙값)·`excess_eq_ret`(= ret − bench_eq_ret)를 함께 남긴다. 보고·비교 전용이고 학습·IC·`valueAdd` 는 기존 지수 대비 `excess_ret` 그대로다.
 - KPI: 변형별(LIVE·QUANT_TOPN·LLM_NOMEM) LONG 픽 승률·평균 초과±se·후보군 평균·**부가가치**, AVOID 별도(v9 이전 행), 국면 적중·Brier skill, 보정 표, 주간 보고에 "20일 추세 지속 적중 · 무효화 신호 적중" 별도 줄. `data_quality=OK` 만. **2026-09-27(advice-v9)부터 후보군 평균은 LONG 픽이 있는 판단만**이고, 관망(0픽) 판단은 `abstainDays`·`abstainPoolMeanExcess` 로 따로 본다(§1.11). MORNING−DAILY 대응 비교는 한쪽만 관망이면 그쪽 초과를 0(현금)으로 둔다.
@@ -1074,3 +1080,86 @@ AdviseJob.advise … PUBLISH → SHADOW_NOMEM → SHADOW_NONEWS → SHADOW_TOOLS
 - **ADVISE 락(25분) 안의 도구 섀도 최악 소요**: 도구 섀도는 발행 뒤 마지막 단계지만 소프트 마감 240초에 라운드 1회(판단용 Claude 최악 약 7분 + OpenAI 폴백)가 더해질 수 있다. LIVE 판단·NOMEM·NONEWS 섀도와 합친 최악 소요가 락 안에 드는지 확인하지 않았다.
 - **"자료 없음" 부수효과**: KIS 가 "조회할 자료가 없습니다" 로 답하면 도구는 빈 결과로 처리하지만, 그 전에 `KisApiClient` 가 `tb_stock_kis_api_failure` 에 1행을 남긴다. 투자의견·대차 자료가 없는 종목이 많으면 실패 통계가 부풀 수 있다.
 - **0.25 변동 상한·근거 비율 임계값**은 검증되지 않은 값이다(§15.3·§15.2).
+
+## 16. advice-v12 비교 실험 (2026-12-22)
+
+발행본(LIVE, advice-v11)은 그대로 두고, 프롬프트를 바꾼 섀도(LLM_V12)와 같은 프롬프트를 다시 부른 섀도(LLM_AA)를 나란히 쌓아 문구 효과를 잰다. 이와 함께 변형 간 날짜 대응 비교(`pairs`), 인용 판정 기록(`guard_json.cited`), 지수 방향의 시가 기준 병행 채점(`INDEX_OPEN`)을 추가했다. LIVE 의 픽·발행 결과는 바뀌지 않는다.
+
+### 16.1 섀도 2종과 켜는 법
+
+| 변형 | 입력 | 프롬프트 | 픽 확신도 허용값 | 읽는 법 |
+|---|---|---|---|---|
+| LLM_AA | LIVE 와 같음(뉴스·메모리 포함) | advice-v11 | 0.55~0.90 | AA − LIVE = 표본 잡음 |
+| LLM_V12 | LIVE 와 같음 | advice-v12 | 0.45~0.90 | V12 − AA = 문구·격자의 효과 |
+
+- **켜기**: env `ADVISOR_SHADOW_V12_ENABLED=true` 로 재생성한다(기본 꺼짐). 두 섀도는 스위치 하나로 함께 켜진다 — AA 없이 V12 만 보면 차이가 문구 때문인지 표본 잡음인지 가를 수 없다.
+- **기간**: 변형마다 첫 저장일부터 `v12-weeks`·`aa-weeks`(각 26주)가 지나면 "섀도 기간 종료" 로 건너뛴다. 경계일은 포함한다.
+- **advice-v12 의 차이**: 선정 순서 4단계(규칙 10), 확신도를 "진입일 시가~청산일 종가에 소속 시장 지수를 넘을 확률" 로 정의(규칙 3), 인용 이름 형식(규칙 4). `regime.pUp`·추세 전망 confidence 의 허용값은 v11 과 같은 0.55~0.90 이다.
+- **0.50 미만 픽**: 가드가 제거하고 `guard_json.belowEven` 에 센다(`removed` 에도 포함). v11 격자에서는 나올 수 없다. 섀도의 제거율은 PARTIAL 경보를 울리지 않는다.
+- **저장하지 않는 날**: LIVE 와 다른 공급자가 답했거나(`shadowProviderMismatch.{variant}`) 빈 판단이면(`shadowIncomplete.{variant}`) 메타만 남긴다. 한쪽이 저장되지 않거나 실패해도 다른 쪽은 돈다.
+- **범위**: DAILY 만. ADHOC·H20 은 건너뛴다. run 메타 `shadowAaAdviceId`·`shadowV12AdviceId`, 입력·응답 원문은 관리자 `GET /advices/{id}/prompt` 의 `LLM_AA`·`LLM_V12` 키다.
+
+### 16.2 호출 수와 소요 시간
+
+- 켜면 일일 LLM 호출이 **2회** 늘어난다. LIVE 저장·발행 뒤 NOMEM → NONEWS → AA → V12 → TOOLS 순서로 하나씩 돈다.
+- **ADVISE 락은 25분**(`lockAtMostFor`)이다. 섀도는 LIVE 발행 뒤에 돌므로 락이 먼저 풀려 다음 5분 주기가 깨어나도 게이트가 "이미 판단이 있습니다" 로 조용히 끝낸다. 섀도가 두 번 돌지는 않는다.
+- **금요일 20:10 H20 과의 관계**: H20 은 락 이름과 잡 유형이 달라 ADVISE 를 기다리지 않는다. 수집이 늦어 ADVISE 가 19:55 에 시작하고 섀도가 길어지면 두 잡이 겹쳐 돌 수 있다.
+- 호출 1건은 Claude 응답 타임아웃 300초에 재시도·OpenAI 폴백이 더해질 수 있다. 섀도를 모두 켠 날의 최악 소요는 측정하지 않았다. 켠 뒤 첫 주에 `GET /runs/{id}` 의 단계 기록으로 확인한다.
+
+### 16.3 변형 간 날짜 대응 비교 `pairs`
+
+- **노출**: `performanceSummary`(채팅·MCP), MCP `advicePerformance`. 쌍은 `LLM_V12-LLM_AA`, `LLM_AA-LIVE`, `LIVE-LLM_NOMEM` 이고 값은 앞 − 뒤다. 주간 보고에는 AA·V12 짝이 있을 때 `v12 비교 …` 한 줄이 나온다.
+- **selection(선택 효과)**: 양쪽 모두 채점된 픽이 있는 날의 비용 차감 초과수익 평균 차.
+- **overall(전체 판단 효과)**: 관망일을 현금 0(초과 = −벤치 수익률)으로 두고 포함한 차. 채점 전이거나 벤치가 없어 뺀 날은 `overallExcluded` 다.
+- **날 수**: `pairedDays` 는 양쪽 판단이 모두 있는 날(미채점 포함), `aOnly`·`bOnly` 는 한쪽만 있어 뺀 날이다. `data_quality=OK` 인 판단만 쓴다. `meanJaccard` 는 픽 겹침(둘 다 관망이면 1), `aAbstainRate`·`bAbstainRate` 는 관망 비율이다.
+- **판정 순서**: 먼저 `LLM_AA-LIVE` 로 같은 프롬프트에서도 생기는 차이의 크기를 본다. 그다음 `LLM_V12-LLM_AA` 를 그 크기와 견준다.
+- **구간으로 읽는다**: `seDiff`·`t` 는 날짜를 독립으로 본 값이라 5거래일 보유 구간의 겹침을 반영하지 않는다. 판정은 `ciLow`~`ciHigh`(이동 블록 부트스트랩 95%, 블록 = 호라이즌, 2,000회, 시드 고정)로 한다. n 이 호라이즌의 2배(10일) 미만이면 구간이 없다. **n 이 10~20일대면 서로 다른 블록이 몇 개 없어 구간이 실제보다 좁게 나올 수 있다.**
+- `tailMean` 은 차이가 가장 나쁜 하위 10% 날짜(올림, 최소 1일)의 평균, `sd` 는 날짜별 차이의 표준편차다.
+- **`quantSameK`**: LIVE·LLM_AA·LLM_V12 각각에 대해, 그날 고른 픽 수 k 만큼 같은 판단의 후보를 `quant_rank` 순으로 뽑은 평균과의 차. 관망일(`abstainDays`)과 채점된 행이 없는 날(`unscoredDays`)은 뺀다.
+
+### 16.4 인용 판정 `guard_json.cited` (기록 전용)
+
+가드가 픽마다 `citedFeatures` 를 실제 전송한 입력과 대조해 판정별 건수를 남긴다. LIVE 와 모든 `AdviceGuard` 섀도에 붙고, 픽 결과는 바꾸지 않는다. 종목 특징 값이 어긋나면 픽을 버리는 기존 규칙(`citedMismatch`)은 그대로다.
+
+| 키 | 뜻 |
+|---|---|
+| `picks` / `emptyPicks` / `total` | 검사한 픽 수(폐기될 픽 포함) / 인용이 없는 픽 수 / 인용 건수 |
+| `match` | 입력 값과 일치(상대 2% 또는 절대 1e-4 안) |
+| `mismatchCandidate` | 종목 특징 값 불일치 — 그 픽은 폐기된다 |
+| `mismatchContext` | 시장·업종·테마 값 불일치 — 기록만 한다 |
+| `nullFeature` | 입력에서 값이 null 인 열을 숫자로 인용 |
+| `unknown` | 입력에 없는 이름 |
+| `ambiguous` | 시장·업종·테마를 가리키는 듯하지만 출처를 특정할 수 없는 이름(`kospiR5`, `sectors.rs20`) |
+| `unverified` | 조회표를 만들지 못해 대조하지 않음 |
+| `groups` | 근거 그룹 수 → 픽 수. 그룹은 가격 흐름·수급·거래 활성도·업종/테마·변동성·밸류에이션·시장 7종 |
+
+- **이름 형식**: `market.index.<code>.<col>`, `market.flow.<mkt>.<col>`, `market.global.<sym>.<col>`, `market.link.<kr>.<us>.<col>`, `market.sigma5d.<code>`, `market.trend.<code>.<col>`, `sectors.<code>.<col>`, `theme.<code>.<col>`.
+- **LIVE 의 `unknown`·`ambiguous` 는 위조율이 아니다.** advice-v11 은 시장·업종 인용의 이름 형식을 알려 주지 않는다. 형식을 알려 준 V12 와 직접 비교하지 않는다.
+
+### 16.5 지수 방향 시가 기준 병행 채점 `INDEX_OPEN`
+
+- `tb_advisor_call_score.subject_type` 의 `INDEX` 는 기준일 종가 → 청산일 종가, `INDEX_OPEN` 은 진입일 시가 → 청산일 종가다. 예측·pUp·밴드·적중·Brier 식은 같고 기준값만 다르다. 차이가 밤사이 갭의 영향이다.
+- 진입일 시가가 없거나 0 이하면 `INDEX_OPEN` 만 `MISSING`, 청산일 종가가 없으면 둘 다 `MISSING` 이다.
+- **같은 예측을 두 번 채점한 것이라 합산하거나 콜 수를 두 번 세지 않는다.** 기존 적중률·Brier 는 INDEX 만 쓰고, `INDEX_OPEN` 은 `regime.openBasis {calls, hitRate, meanBrier, brierSkill, missing}` 로 따로 나온다. 콜 채점 행을 그대로 싣는 `adviceChecks`·`adviceDetail`·`adviceScores` 에는 두 행이 모두 보인다.
+
+### 16.6 배포·채우기·롤백 순서
+
+1. **SQL**: `psql "$DATABASE_URL" -1 -f src/main/resources/db/migrate/20261222_01_advisor_v12_shadow.sql` — 컬럼 주석만 바꾼다. 확인 SQL 은 파일 머리말.
+2. **앱 배포**. `INDEX_OPEN` 채점·`guard_json.cited`·`pairs` 는 바로 켜지고 섀도 2종은 꺼져 있다.
+3. **과거 행 채우기(선택)**: 같은 파일 끝의 (3-a) 주석 블록을 꺼내 실행한다. **반드시 새 코드 배포 뒤에** 한다 — 읽기 매퍼가 `Enum.valueOf` 라 이전 버전은 `INDEX_OPEN` 행을 읽는 순간 예외가 난다. 먼저 블록 머리의 SELECT 로 지수 일봉의 시가 분포를 확인한다. 이미 있는 행은 건드리지 않아 재실행해도 안전하다.
+4. **섀도 켜기**: `ADVISOR_SHADOW_V12_ENABLED=true` 로 재생성. 다음 ADVISE 뒤 확인:
+   ```sql
+   SELECT advice_id, variant, prompt_version, guard_json->'belowEven' below_even, guard_json->'cited' cited
+   FROM tb_advisor_advice WHERE advice_kind = 'DAILY' AND variant IN ('LIVE', 'LLM_AA', 'LLM_V12') ORDER BY advice_id DESC LIMIT 6;
+   ```
+5. **섀도만 끄기**: `ADVISOR_SHADOW_V12_ENABLED=false` 로 재생성. 쌓인 행은 남겨도 된다.
+6. **이전 버전으로 롤백**: 앱을 멈추고, 이전 버전을 띄우기 **전에** `DELETE FROM tb_advisor_call_score WHERE subject_type = 'INDEX_OPEN';` 을 실행한다. 섀도를 켠 적이 있으면 `LLM_AA`·`LLM_V12` 판단 행도 같은 이유로 이전 버전의 채점(`ScoreJob.unscored` 가 모든 변형을 읽는다)을 멈추게 한다. 백업한 뒤 마이그레이션 (3-b) 의 DELETE 로 지운다.
+
+### 16.7 알려진 한계
+
+- **run 행의 `model`·`prompt_version`** 은 그 run 의 마지막 LLM 호출 값이다. 섀도를 켜면 LIVE 가 v11 이어도 run 은 `advice-v12` 로 보일 수 있다(도구 섀도까지 돌면 `advice-tools-v1`). 판단 헤더(`tb_advisor_advice`)의 값은 정확하다.
+- **접두사 없는 지수 인용**: 후보 특징 맵에는 프롬프트로 보내지 않는 `r1`·`r5`·`close`·`distMa20`·`distMa60` 도 있다. 모델이 지수의 5일 수익률을 `r5` 라고만 적으면 종목의 r5 와 대조돼 불일치로 픽이 폐기될 수 있다. 이번 변경 전부터 있던 동작이다.
+- **0.45 응답의 처리 차이**: v11 격자에서는 0.55 로 스냅돼 픽이 남고 v12 격자에서는 제거된다. 스키마 enum 이 v11 에서는 0.45 를 막으므로 enum 을 벗어난 응답에서만 생긴다.
+- **근거 그룹 기준**: 가드와 advice-v12 규칙 4 는 같은 그룹을 쓴다 — 가격 흐름·수급·거래 활성도·업종·테마(`secRs60`·`secCons`·`sectors.*`·`theme.*`)·변동성·밸류에이션·시장(`market.*`). advice-v11 에는 그룹 정의가 없으므로 LIVE·LLM_AA 의 `groups` 는 가드 기준으로만 센 값이다.
+- **관리자 화면**: blog-nextjs 의 콜 종류 라벨에 `INDEX_OPEN` 이 아직 없다(이번 범위 밖).
+- **평가 기간·최소 검출 효과**는 아직 등록하지 않았다. 등록 전에 V12 의 우열을 판정하지 않는다.

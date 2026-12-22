@@ -110,6 +110,7 @@ class WeeklyReviewJobTest {
     when(kpi.trendSummary(any(), any(), any())).thenReturn(new AdvisorKpiService.TrendSummary(0, null, null, 0, null));
     when(kpi.morningSummary(any(), any(), any())).thenReturn(new AdvisorKpiService.MorningSummary(0, null, null));
     when(kpi.calibration(any(), any())).thenReturn(List.of(new AdvisorKpiService.CalibrationRow(0.7, 20, 0.55, 0.004)));
+    when(kpi.variantVsVariant(any(), any(), any(), any())).thenAnswer(i -> comparison(i.getArgument(0), i.getArgument(1), List.of(), 0, null));
     when(adviceWriter.countLivePicks(AdviceKind.DAILY)).thenReturn(0);
     when(adviceWriter.findLatest(any(), any(), any())).thenReturn(Optional.of(AdviceHeader.builder().adviceId(842L).runId(77L).baseDate(today.minusDays(2)).build()));
     when(promptInputs.find(77L, AdviceVariant.LIVE)).thenReturn(Optional.of(new PromptInputRow(77L, AdviceVariant.LIVE, "advice-v1", "sha",
@@ -159,7 +160,8 @@ class WeeklyReviewJobTest {
     ArgumentCaptor<kr.hvy.blog.modules.advisor.application.slack.WeeklyReviewMessage> message =
         ArgumentCaptor.forClass(kr.hvy.blog.modules.advisor.application.slack.WeeklyReviewMessage.class);
     verify(notifier).publish(message.capture());
-    assertThat(message.getValue().toBlocks().toString()).contains("LIVE vs NOMEM(최근 4주): 쌍 없음").contains("OPEN 노트 10영업일 초과: 0건");
+    assertThat(message.getValue().toBlocks().toString()).contains("LIVE vs NOMEM(최근 4주): 쌍 없음").contains("OPEN 노트 10영업일 초과: 0건")
+        .as("AA·V12 짝이 없으면 v12 비교 줄을 내지 않는다").doesNotContain("v12 비교");
     verify(notes).countStaleOpen(today.minusDays(14));
   }
 
@@ -307,6 +309,24 @@ class WeeklyReviewJobTest {
     assertThat(execution.warnings()).anyMatch(w -> w.contains("SEED") && w.contains("IC_BACKFILL"))
         .anyMatch(w -> w.startsWith("[h=20]") && w.contains("활성 가중치 세트 없음"));
     verify(weightSets, never()).insert(any(), any(Boolean.class));
+  }
+
+  @Test
+  @DisplayName("v12 비교: AA·V12 짝이 있으면 문구 효과·잡음 기준선·Jaccard 를 한 줄로 싣고, 채점된 짝이 없으면 채점 대기로 적는다")
+  void v12ComparisonLine() {
+    when(kpi.variantVsVariant(org.mockito.ArgumentMatchers.eq(AdviceVariant.LLM_V12), org.mockito.ArgumentMatchers.eq(AdviceVariant.LLM_AA), any(), any()))
+        .thenReturn(comparison(AdviceVariant.LLM_V12, AdviceVariant.LLM_AA, List.of(0.01, 0.03), 4, 0.5));
+    when(kpi.variantVsVariant(org.mockito.ArgumentMatchers.eq(AdviceVariant.LLM_AA), org.mockito.ArgumentMatchers.eq(AdviceVariant.LIVE), any(), any()))
+        .thenReturn(comparison(AdviceVariant.LLM_AA, AdviceVariant.LIVE, List.of(), 4, 0.75));
+
+    job.execute(execution());
+
+    assertThat(reportText()).contains("v12 비교 4일: V12−AA 선택 효과 +2.00%p ±1.00 (n=2) · AA−LIVE(잡음) 채점 대기 · Jaccard V12/AA 0.50, AA/LIVE 0.75 (se 는 겹침 미반영)");
+  }
+
+  private static AdvisorKpiService.VariantComparison comparison(AdviceVariant a, AdviceVariant b, List<Double> diffs, int pairedDays, Double jaccard) {
+    AdvisorKpiService.DiffStats stats = AdvisorKpiService.DiffStats.of(diffs, 5);
+    return new AdvisorKpiService.VariantComparison(a, b, null, null, 5, stats, stats, pairedDays, 0, 0, 0, jaccard, null, null, List.of());
   }
 
   private static kr.hvy.blog.modules.advisor.domain.model.PickRow pick(String ticker, double conviction) {

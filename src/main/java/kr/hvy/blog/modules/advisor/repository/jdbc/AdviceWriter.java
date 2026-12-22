@@ -245,6 +245,14 @@ public class AdviceWriter {
   }
 
   /**
+   * 해당 종류·변형이 처음 저장된 기준일 — LLM_AA·LLM_V12 섀도 병행 기간(advisor.shadow.aa-weeks·v12-weeks)의 시작점. 없으면 empty.
+   */
+  public Optional<LocalDate> firstVariantAdviceDate(AdviceKind kind, AdviceVariant variant) {
+    return jdbc.query("SELECT MIN(base_date) AS d FROM tb_advisor_advice WHERE advice_kind = ? AND variant = ?",
+        rs -> rs.next() ? Optional.ofNullable(rs.getObject("d", LocalDate.class)) : Optional.<LocalDate>empty(), kind.getCode(), variant.getCode());
+  }
+
+  /**
    * 해당 종류의 누적 LIVE 픽 수 (피드백 게이트 판정용). 같은 기준일에 여러 종류가 픽을 내므로 종류를 거르지 않으면 이중 집계된다.
    */
   public int countLivePicks(AdviceKind kind) {

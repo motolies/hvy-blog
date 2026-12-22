@@ -766,6 +766,18 @@ public class AdvisorProperties {
     /** 주간 재현성 측정: 직전 LIVE 입력을 동결한 채 재실행하는 횟수 (0 이면 끔). 픽 집합 Jaccard < 0.7 이면 보고에 경고 */
     private int reproducibilityRuns = 3;
 
+    /**
+     * advice-v12 비교 실험 스위치 (env ADVISOR_SHADOW_V12_ENABLED). LLM_AA(v11 재실행)·LLM_V12 한 쌍을 함께 켠다 — A/A 없이 v12 만 돌리면
+     * 차이가 문구 효과인지 표본 잡음인지 가를 수 없어 비교가 성립하지 않는다
+     */
+    private boolean v12Enabled = false;
+
+    /** LLM_V12 섀도를 병행하는 주 수 (첫 LLM_V12 저장일부터) */
+    private int v12Weeks = 26;
+
+    /** LLM_AA 섀도를 병행하는 주 수 (첫 LLM_AA 저장일부터) */
+    private int aaWeeks = 26;
+
     /** 도구를 쓰는 LLM 섀도(LLM_TOOLS) */
     private Tools tools = new Tools();
   }

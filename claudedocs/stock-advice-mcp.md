@@ -158,6 +158,14 @@ MCP 도구 결과는 JSON `structuredContent`와 동일한 JSON 텍스트를 제
 - **`guard_json`(LIVE, `listAdvices(summary=false)`·`adviceDetail`)**: `evidence {ratio, validated, zeroed, weightSetId}` 는 근거 비율(IC 로 검증된 활성 시그널의 Σ(base×multiplier)/Σbase) — 기록 전용이라 픽을 바꾸지 않는다. `incomplete {attempts, reasons}`·`abstain=true` 는 빈 판단(요약·근거·논거·리스크 누락)이 재요청 뒤에도 남아 관망으로 바꾼 날이고 `kospiDir`·`kosdaqDir` 가 null 이다. 재요청으로 회복한 날은 run 메타 `judgeRetry` 에만 남아 MCP 로는 보이지 않는다.
 - **가중치 `note`·`reason`(`adviceWeights`)**: 2026-12-21~ WEEKLY 세트에서 주간 배수 변동 상한(`advisor.ic.max-multiplier-step`, 기본 ±0.25)에 걸린 시그널은 행 note 끝에 `| 주간 변동 상한 ±0.25: 목표 m … → … (직전 …)` 가, 세트 reason 에 걸린 시그널 수·코드가 붙는다. BACKFILL 세트와 다른 호라이즌 세트에서 출발한 첫 학습은 상한이 없다.
 
+2026-12-22 advice-v12 비교 실험으로 늘어난 필드·변형이다(운영 문서 `stock-advisor.md` §16).
+
+- **변형 `LLM_AA`·`LLM_V12`**: `LLM_AA` 는 LIVE 와 같은 입력·같은 프롬프트(advice-v11)의 재실행, `LLM_V12` 는 같은 입력에 advice-v12 프롬프트를 쓴 섀도다. V12 의 픽 확신도는 0.45~0.90 이고 0.50 미만 픽은 가드가 제거한다(`guard_json.belowEven`). `advisor.shadow.v12-enabled` 가 켜진 기간에만 있다. `listAdvices(variant="LLM_V12")` 로 조회한다.
+- **`pairs`(`performanceSummary`·`advicePerformance`)**: 같은 기준일끼리 짝지은 변형 차이(앞 − 뒤, 비용 차감). `LLM_AA-LIVE` 가 표본 잡음 기준선, `LLM_V12-LLM_AA` 가 문구 효과다. `selection` 은 양쪽 모두 픽이 있는 날, `overall` 은 관망일을 현금으로 포함한 차이다. 표본은 짝지은 날 수 `n` 이고, `seDiff`·`t` 는 보유 구간 겹침을 무시하므로 `ciLow`~`ciHigh` 로 읽는다. n 이 10~20일대면 구간이 실제보다 좁게 나올 수 있다.
+- **`quantSameK`(같은 두 도구)**: LIVE·LLM_AA·LLM_V12 의 픽 평균 − 같은 수의 정량 상위 후보 평균.
+- **콜 채점 `INDEX`·`INDEX_OPEN`(`adviceChecks`·`adviceDetail`·`adviceScores`)**: `INDEX` 는 기준일 종가 → 청산일 종가, `INDEX_OPEN` 은 진입일 시가 → 청산일 종가다. 같은 예측을 두 구간으로 채점한 것이므로 합산하거나 중복 집계하지 않는다. 기존 적중률·Brier 는 INDEX 기준이고, 시가 기준 요약은 `regime.openBasis`(`missing` = 채점하지 못한 콜 수)다.
+- **`guard_json.cited`(`listAdvices(summary=false)`·`adviceDetail`)**: 인용 판정 건수(`match`·`mismatchCandidate`·`mismatchContext`·`nullFeature`·`unknown`·`ambiguous`·`unverified`), 인용 없는 픽 수 `emptyPicks`, 근거 그룹 수별 픽 수 `groups`. 기록 전용이다. advice-v11 은 시장·업종 인용의 이름 형식을 알려 주지 않으므로 LIVE 의 `unknown`·`ambiguous` 는 위조율이 아니다.
+
 ## 구현과 검증
 
 ```mermaid

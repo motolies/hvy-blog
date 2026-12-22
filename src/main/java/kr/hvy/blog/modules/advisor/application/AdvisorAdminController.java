@@ -178,14 +178,15 @@ public class AdvisorAdminController {
   }
 
   /**
-   * 프롬프트 스냅샷(tb_advisor_prompt_input)을 남기는 변형 — LIVE 와 LLM 섀도(LLM_NOMEM·LLM_NONEWS·LLM_TOOLS). QUANT 섀도는 LLM 이 없어 행이 없다.
+   * 프롬프트 스냅샷(tb_advisor_prompt_input)을 남기는 변형 — LIVE 와 LLM 섀도(LLM_NOMEM·LLM_NONEWS·LLM_TOOLS·LLM_AA·LLM_V12). QUANT 섀도는 LLM 이 없어 행이 없다.
    */
   static final List<AdviceVariant> PROMPT_VARIANTS =
-      List.of(AdviceVariant.LIVE, AdviceVariant.LLM_NOMEM, AdviceVariant.LLM_NONEWS, AdviceVariant.LLM_TOOLS);
+      List.of(AdviceVariant.LIVE, AdviceVariant.LLM_NOMEM, AdviceVariant.LLM_NONEWS, AdviceVariant.LLM_TOOLS, AdviceVariant.LLM_AA,
+          AdviceVariant.LLM_V12);
 
   /**
    * 재현용 입력·출력 원문. 판단 run 의 {@link #PROMPT_VARIANTS} 중 스냅샷이 있는 변형만 변형 코드를 키로 싣는다(없는 변형은 키가 없다).
-   * LLM_NONEWS·LLM_TOOLS 는 2026-12-21 추가 — 기존 키(LIVE·LLM_NOMEM)는 그대로라 응답을 읽는 쪽은 바뀌지 않는다.
+   * LLM_NONEWS·LLM_TOOLS 는 2026-12-21, LLM_AA·LLM_V12 는 2026-12-22 추가 — 기존 키(LIVE·LLM_NOMEM)는 그대로라 응답을 읽는 쪽은 바뀌지 않는다.
    */
   @GetMapping("/advices/{adviceId}/prompt")
   public Map<String, PromptInputRow> prompt(@PathVariable long adviceId) {

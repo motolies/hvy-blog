@@ -33,6 +33,7 @@ import org.springframework.transaction.support.TransactionTemplate;
  *   <li>동일가중 벤치(2026-12-21, 보고 전용): 기준일 시점 KOSPI200 구성 종목의 같은 구간 수익률 중앙값 → bench_eq_ret·excess_eq_ret — {@link #CANDIDATE_SQL}</li>
  *   <li>청산일 행이 없으면 구간 마지막 거래일 종가로 청산: 상폐면 DELISTED, 아니면 SUSPENDED — 학습에 포함(빼면 낙관 편향)</li>
  *   <li>국면: close-to-close, 밴드 = band-sigma × σ_1d × √h(h=5 면 σ_5d), NEUTRAL 은 밴드 안이 적중, Brier 는 부호 기준</li>
+ *   <li>국면 병행(INDEX_OPEN, 2026-12-22): 같은 예측·밴드·식을 진입일 시가 → 청산일 종가(종목 픽과 같은 구간)에 적용한다 — {@link #indexScores}</li>
  *   <li>섹터: 업종 지수(tb_stock_index_daily 에 섹터 코드가 있으면) 아니면 MV 동일가중 등락 합, 시장 지수 대비 초과 > 0 이 적중</li>
  *   <li>추세 전망(advice-v2, h=20 패스만): TREND 는 지속 버킷 일치, TREND_INV 는 무효화 신호와 실제 전환의 일치 — {@link #trendScores}</li>
  *   <li>잠정(PROVISIONAL) → 확정(CONFIRMED) 은 같은 SQL 을 다시 돌려 덮어쓴다 (유상증자 계수 지연 반영)</li>
@@ -117,15 +118,18 @@ public class AdviceScoringService {
       """;
 
   // σ 는 호라이즌에 맞춰 σ_1d × √h — 2026-09-13 이전엔 √5 고정이라 진단 h=1 은 거의 NEUTRAL, h=20 은 거의 UP/DOWN 으로 찍혔다
+  // entry_open 은 INDEX_OPEN 의 기준값(기준일 다음 거래일 시가). 진입일 행이 없어도 INDEX 행이 빠지지 않게 LEFT JOIN 한다
   private static final String INDEX_SQL = """
       WITH cal AS (SELECT trade_date, ROW_NUMBER() OVER (ORDER BY trade_date) AS rn FROM vw_stock_market_calendar),
       base AS (SELECT rn FROM cal WHERE trade_date = :baseDate),
-      win AS (SELECT ch.trade_date AS exit_date FROM base b JOIN cal ch ON ch.rn = b.rn + :h)
-      SELECT i0.index_code, i0.close_price AS base_close, ix.close_price AS exit_close,
+      win AS (SELECT c1.trade_date AS entry_date, ch.trade_date AS exit_date
+              FROM base b JOIN cal c1 ON c1.rn = b.rn + 1 JOIN cal ch ON ch.rn = b.rn + :h)
+      SELECT i0.index_code, i0.close_price AS base_close, ie.open_price AS entry_open, ix.close_price AS exit_close,
              (SELECT STDDEV_SAMP(ret_1d) * SQRT(:h) FROM (SELECT ret_1d FROM mv_stock_index_metric im
                  WHERE im.index_code = i0.index_code AND im.trade_date <= :baseDate ORDER BY trade_date DESC LIMIT :sigmaN) s) AS sigma_h
       FROM tb_stock_index_daily i0
                CROSS JOIN win w
+               LEFT JOIN tb_stock_index_daily ie ON ie.index_code = i0.index_code AND ie.trade_date = w.entry_date
                LEFT JOIN tb_stock_index_daily ix ON ix.index_code = i0.index_code AND ix.trade_date = w.exit_date
       WHERE i0.trade_date = :baseDate AND i0.index_code IN (:codes)
       """;
@@ -275,45 +279,62 @@ public class AdviceScoringService {
     });
   }
 
+  /** 지수 1개의 채점 입력: 기준일 종가·진입일 시가·청산일 종가와 밴드(band-sigma × σ_h, σ 가 없으면 null) */
+  private record IndexPrices(String code, Double baseClose, Double entryOpen, Double exitClose, Double band) {
+  }
+
   /**
    * 국면(지수 방향) 채점: 0001·1001. 예측이 없으면(섀도) 빈 목록.
+   * <p>
+   * 같은 예측을 두 구간으로 채점한다: INDEX 는 기준일 종가 → 청산일 종가, INDEX_OPEN 은 진입일(기준일 다음 거래일) 시가 → 청산일 종가(종목 픽과 같은 구간).
+   * 둘의 차이가 시초가 갭의 영향이다. INDEX 행이 먼저 오고 INDEX_OPEN 행이 뒤에 붙는다. h=1 이면 INDEX_OPEN 은 진입일 하루의 시가 → 종가다.
    */
   List<CallScoreRow> indexScores(AdviceHeader advice, int h, ScoreStage stage) {
     if (advice.kospiDir() == null && advice.kosdaqDir() == null) {
       return List.of();
     }
     double bandSigma = properties.getScoring().getBandSigma();
-    return jdbc.query(INDEX_SQL, Map.of("baseDate", advice.baseDate(), "h", h, "codes", List.of("0001", "1001"),
+    List<IndexPrices> prices = jdbc.query(INDEX_SQL, Map.of("baseDate", advice.baseDate(), "h", h, "codes", List.of("0001", "1001"),
         "sigmaN", properties.getScoring().getSigmaLookbackDays()), (rs, i) -> {
-      String code = rs.getString("index_code");
-      DirectionCall predicted = "0001".equals(code) ? advice.kospiDir() : advice.kosdaqDir();
-      if (predicted == null) {
-        return null;
-      }
-      Double baseClose = nullable(rs.getObject("base_close"));
-      Double exitClose = nullable(rs.getObject("exit_close"));
       Double sigma = nullable(rs.getObject("sigma_h"));
-      Double band = sigma == null ? null : bandSigma * sigma;
-      if (baseClose == null || exitClose == null || baseClose <= 0) {
-        return CallScoreRow.builder().adviceId(advice.adviceId()).subjectType(CallSubject.INDEX).subjectCode(code).horizonDays(h).stage(stage)
-            .status(ScoreStatus.MISSING).predicted(predicted.getCode()).pUp(advice.pUp()).baseValue(baseClose).band(band).build();
-      }
-      double ret = exitClose / baseClose - 1;
-      double effectiveBand = band == null ? 0.005 : band;
-      // 밴드 안(경계 포함)은 NEUTRAL — 변동성 0 인 합성 데이터에서 0 수익률이 DOWN 으로 찍히지 않게 경계를 포함한다
-      String actualDir = Math.abs(ret) <= effectiveBand ? DirectionCall.NEUTRAL.getCode() : (ret > 0 ? DirectionCall.UP.getCode() : DirectionCall.DOWN.getCode());
-      boolean hit = predicted.getCode().equals(actualDir);
-      double pUp = advice.pUp() == null ? 0.5 : advice.pUp();
-      double probUp = switch (predicted) {
-        case UP -> pUp;
-        case DOWN -> 1 - pUp;
-        case NEUTRAL -> 0.5;
-      };
-      double brier = Math.pow(probUp - (ret > 0 ? 1 : 0), 2);
-      return CallScoreRow.builder().adviceId(advice.adviceId()).subjectType(CallSubject.INDEX).subjectCode(code).horizonDays(h).stage(stage)
-          .status(ScoreStatus.SCORED).predicted(predicted.getCode()).pUp(advice.pUp()).baseValue(baseClose).exitValue(exitClose)
-          .actualRet(ret).band(effectiveBand).actualDir(actualDir).hit(hit).brier(brier).build();
-    }).stream().filter(r -> r != null).toList();
+      return new IndexPrices(rs.getString("index_code"), nullable(rs.getObject("base_close")), nullable(rs.getObject("entry_open")),
+          nullable(rs.getObject("exit_close")), sigma == null ? null : bandSigma * sigma);
+    }).stream().filter(p -> indexPrediction(advice, p.code()) != null).toList();
+    List<CallScoreRow> rows = new ArrayList<>();
+    prices.forEach(p -> rows.add(indexRow(advice, CallSubject.INDEX, p, p.baseClose(), h, stage)));
+    prices.forEach(p -> rows.add(indexRow(advice, CallSubject.INDEX_OPEN, p, p.entryOpen(), h, stage)));
+    return rows;
+  }
+
+  /** 지수 코드에 해당하는 방향 예측 (0001 KOSPI, 그 밖은 KOSDAQ). 예측이 없으면 null */
+  private static DirectionCall indexPrediction(AdviceHeader advice, String code) {
+    return "0001".equals(code) ? advice.kospiDir() : advice.kosdaqDir();
+  }
+
+  /**
+   * 지수 방향 콜 1행: base → 청산일 종가 수익률을 밴드로 방향화해 예측과 대조한다. INDEX 와 INDEX_OPEN 은 base 만 다르고 밴드·적중·Brier 식을 공유한다.
+   * base 가 없거나 0 이하, 또는 청산 종가가 없으면 MISSING(예측·pUp·밴드는 채운다).
+   */
+  private static CallScoreRow indexRow(AdviceHeader advice, CallSubject subject, IndexPrices prices, Double base, int h, ScoreStage stage) {
+    DirectionCall predicted = indexPrediction(advice, prices.code());
+    Double exit = prices.exitClose();
+    CallScoreRow.CallScoreRowBuilder row = CallScoreRow.builder().adviceId(advice.adviceId()).subjectType(subject).subjectCode(prices.code())
+        .horizonDays(h).stage(stage).predicted(predicted.getCode()).pUp(advice.pUp()).baseValue(base);
+    if (base == null || exit == null || base <= 0) {
+      return row.status(ScoreStatus.MISSING).band(prices.band()).build();
+    }
+    double ret = exit / base - 1;
+    double effectiveBand = prices.band() == null ? 0.005 : prices.band();
+    // 밴드 안(경계 포함)은 NEUTRAL — 변동성 0 인 합성 데이터에서 0 수익률이 DOWN 으로 찍히지 않게 경계를 포함한다
+    String actualDir = Math.abs(ret) <= effectiveBand ? DirectionCall.NEUTRAL.getCode() : (ret > 0 ? DirectionCall.UP.getCode() : DirectionCall.DOWN.getCode());
+    double pUp = advice.pUp() == null ? 0.5 : advice.pUp();
+    double probUp = switch (predicted) {
+      case UP -> pUp;
+      case DOWN -> 1 - pUp;
+      case NEUTRAL -> 0.5;
+    };
+    return row.status(ScoreStatus.SCORED).exitValue(exit).actualRet(ret).band(effectiveBand).actualDir(actualDir)
+        .hit(predicted.getCode().equals(actualDir)).brier(Math.pow(probUp - (ret > 0 ? 1 : 0), 2)).build();
   }
 
   /**

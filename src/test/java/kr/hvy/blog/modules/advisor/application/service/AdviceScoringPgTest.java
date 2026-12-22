@@ -767,7 +767,203 @@ class AdviceScoringPgTest {
     assertThat(saved.trendKospi()).isNull();
 
     // INDEX 진단 채점의 σ 가 √h 로 커진다 (변동성 0 인 합성 데이터라 밴드는 0 이지만 :h 파라미터 SQL 이 실행되는지 확인)
-    assertThat(scoring.indexScores(advice, 20, ScoreStage.PROVISIONAL)).hasSize(2).allMatch(r -> r.band() != null && r.band() == 0.0);
+    assertThat(scoring.indexScores(advice, 20, ScoreStage.PROVISIONAL)).as("지수 2 × (INDEX, INDEX_OPEN)").hasSize(4)
+        .allMatch(r -> r.band() != null && r.band() == 0.0);
+  }
+
+  @Test
+  @DisplayName("INDEX(기준일 종가 → 청산일 종가) 회귀 고정: INDEX_OPEN 병행 채점이 붙어도 값·순서가 그대로다")
+  void indexRowsUnchanged() {
+    withIndexPrices(() -> {
+      AdviceHeader advice = adviceWriter.findById(insertAdvice(D.get(10), AdviceVariant.LIVE, List.of(1), Map.of(1, PickDirection.LONG))).orElseThrow();
+      double band = properties.getScoring().getBandSigma() * indexSigma(5);
+      assertThat(band).as("밴드가 0 이 아니고 2% 보다 작아야 의미 있는 고정이다").isBetween(0.001, 0.019);
+
+      List<CallScoreRow> rows = scoring.indexScores(advice, 5, ScoreStage.PROVISIONAL).stream().filter(r -> r.subjectType() == CallSubject.INDEX).toList();
+
+      assertThat(rows).extracting(CallScoreRow::subjectCode).containsExactlyInAnyOrder("0001", "1001");
+      CallScoreRow kospi = rows.stream().filter(r -> r.subjectCode().equals("0001")).findFirst().orElseThrow();
+      assertThat(kospi.status()).isEqualTo(ScoreStatus.SCORED);
+      assertThat(kospi.stage()).isEqualTo(ScoreStage.PROVISIONAL);
+      assertThat(kospi.horizonDays()).isEqualTo(5);
+      assertThat(kospi.predicted()).isEqualTo("UP");
+      assertThat(kospi.pUp()).isEqualTo(0.7);
+      assertThat(kospi.baseValue()).isEqualTo(100.0);
+      assertThat(kospi.exitValue()).isEqualTo(102.0);
+      assertThat(kospi.actualRet()).isCloseTo(0.02, within(1e-12));
+      assertThat(kospi.benchRet()).isNull();
+      assertThat(kospi.band()).isCloseTo(band, within(1e-12));
+      assertThat(kospi.actualDir()).isEqualTo("UP");
+      assertThat(kospi.hit()).isTrue();
+      assertThat(kospi.brier()).isCloseTo(0.09, within(1e-12));
+      assertThat(kospi.eventDate()).isNull();
+    });
+  }
+
+  @Test
+  @DisplayName("INDEX_OPEN: 기준 종가 100·진입 시가 104·청산 종가 102 → INDEX +2.00% / INDEX_OPEN −1.92%. 밴드는 같고 적중은 밴드에 따라 갈린다. h=1 은 시가 → 당일 종가")
+  void indexOpenScoring() {
+    withIndexPrices(() -> {
+      AdviceHeader advice = adviceWriter.findById(insertAdvice(D.get(10), AdviceVariant.LIVE, List.of(1), Map.of(1, PickDirection.LONG))).orElseThrow();
+      List<CallScoreRow> rows = scoring.indexScores(advice, 5, ScoreStage.PROVISIONAL);
+      assertThat(rows).extracting(CallScoreRow::subjectType)
+          .containsExactly(CallSubject.INDEX, CallSubject.INDEX, CallSubject.INDEX_OPEN, CallSubject.INDEX_OPEN);
+      CallScoreRow close = call(rows, CallSubject.INDEX, "0001");
+      CallScoreRow open = call(rows, CallSubject.INDEX_OPEN, "0001");
+      assertThat(close.actualRet()).isCloseTo(0.02, within(1e-12));
+      assertThat(open.status()).isEqualTo(ScoreStatus.SCORED);
+      assertThat(open.baseValue()).isEqualTo(104.0);
+      assertThat(open.exitValue()).isEqualTo(102.0);
+      assertThat(open.actualRet()).isCloseTo(102.0 / 104.0 - 1, within(1e-12)).isCloseTo(-0.01923, within(1e-5));
+      assertThat(open.band()).isEqualTo(close.band());
+      assertThat(open.predicted()).isEqualTo("UP");
+      assertThat(open.pUp()).isEqualTo(0.7);
+      // 밴드 < 1.92%: 방향이 반대로 갈린다 — 예측 UP 은 INDEX 만 적중, Brier 는 (0.7 − 0)²
+      assertThat(close.hit()).isTrue();
+      assertThat(open.actualDir()).isEqualTo("DOWN");
+      assertThat(open.hit()).isFalse();
+      assertThat(open.brier()).isCloseTo(0.49, within(1e-12));
+
+      // 밴드 1.96% (1.92% 와 2.00% 사이): INDEX 는 UP, INDEX_OPEN 은 NEUTRAL — 예측이 UP 이냐 NEUTRAL 이냐에 따라 적중이 서로 뒤집힌다
+      properties.getScoring().setBandSigma(0.0196 / indexSigma(5));
+      List<CallScoreRow> up = scoring.indexScores(advice, 5, ScoreStage.PROVISIONAL);
+      assertThat(call(up, CallSubject.INDEX, "0001").hit()).isTrue();
+      assertThat(call(up, CallSubject.INDEX_OPEN, "0001").actualDir()).isEqualTo("NEUTRAL");
+      assertThat(call(up, CallSubject.INDEX_OPEN, "0001").hit()).isFalse();
+      List<CallScoreRow> neutral = scoring.indexScores(advice.toBuilder().kospiDir(DirectionCall.NEUTRAL).build(), 5, ScoreStage.PROVISIONAL);
+      assertThat(call(neutral, CallSubject.INDEX, "0001").hit()).isFalse();
+      assertThat(call(neutral, CallSubject.INDEX_OPEN, "0001").hit()).isTrue();
+      assertThat(call(neutral, CallSubject.INDEX_OPEN, "0001").brier()).isCloseTo(0.25, within(1e-12));
+
+      // h=1: 진입일 = 청산일 — 시가 104 → 당일 종가 103
+      List<CallScoreRow> h1 = scoring.indexScores(advice, 1, ScoreStage.PROVISIONAL);
+      assertThat(call(h1, CallSubject.INDEX, "0001").actualRet()).isCloseTo(0.03, within(1e-12));
+      assertThat(call(h1, CallSubject.INDEX_OPEN, "0001").actualRet()).isCloseTo(103.0 / 104.0 - 1, within(1e-12));
+
+      // 예측이 없으면 두 종류 모두 없다 — 전부 없으면 빈 목록, KOSDAQ 만 없으면 KOSPI 2행
+      assertThat(scoring.indexScores(advice.toBuilder().kospiDir(null).kosdaqDir(null).build(), 5, ScoreStage.PROVISIONAL)).isEmpty();
+      assertThat(scoring.indexScores(advice.toBuilder().kosdaqDir(null).build(), 5, ScoreStage.PROVISIONAL)).hasSize(2)
+          .allMatch(r -> r.subjectCode().equals("0001"));
+    });
+  }
+
+  @Test
+  @DisplayName("INDEX_OPEN MISSING: 진입일 시가가 0 이거나 진입일 행이 없으면 INDEX_OPEN 만 MISSING, 청산 종가가 없으면 둘 다 MISSING (예측·pUp·밴드는 채운다)")
+  void indexOpenMissing() {
+    withIndexPrices(() -> {
+      AdviceHeader advice = adviceWriter.findById(insertAdvice(D.get(10), AdviceVariant.LIVE, List.of(1), Map.of(1, PickDirection.LONG))).orElseThrow();
+      // 캘린더가 0001 일봉에서 나오므로 0001 은 시가 0, 1001 은 행 없음으로 결측을 만든다
+      jdbc.update("UPDATE tb_stock_index_daily SET open_price = 0 WHERE index_code = '0001' AND trade_date = ?", D.get(11));
+      jdbc.update("DELETE FROM tb_stock_index_daily WHERE index_code = '1001' AND trade_date = ?", D.get(11));
+      List<CallScoreRow> rows = scoring.indexScores(advice, 5, ScoreStage.PROVISIONAL);
+      assertThat(rows).hasSize(4);
+      for (String code : List.of("0001", "1001")) {
+        assertThat(call(rows, CallSubject.INDEX, code).status()).isEqualTo(ScoreStatus.SCORED);
+        assertMissing(call(rows, CallSubject.INDEX_OPEN, code));
+      }
+
+      jdbc.update("DELETE FROM tb_stock_index_daily WHERE index_code = '1001' AND trade_date = ?", D.get(15));
+      List<CallScoreRow> noExit = scoring.indexScores(advice, 5, ScoreStage.PROVISIONAL);
+      assertMissing(call(noExit, CallSubject.INDEX, "1001"));
+      assertMissing(call(noExit, CallSubject.INDEX_OPEN, "1001"));
+    });
+  }
+
+  @Test
+  @DisplayName("저장: 지수 2 × (INDEX, INDEX_OPEN) = 4행, 재채점해도 행 수·값이 같고(멱등) 단계만 바뀐다. 국면 KPI·미채점 탐색은 INDEX_OPEN 에 영향받지 않는다")
+  void indexOpenPersistedIdempotently() {
+    withIndexPrices(() -> {
+      long adviceId = insertAdvice(D.get(10), AdviceVariant.LIVE, List.of(1, 5), Map.of(5, PickDirection.LONG));
+      AdviceHeader advice = adviceWriter.findById(adviceId).orElseThrow();
+      scoring.score(advice, 5, ScoreStage.PROVISIONAL).orElseThrow();
+      List<CallScoreRow> first = indexCalls(adviceId);
+      assertThat(first).hasSize(4);
+      assertThat(first.stream().filter(r -> r.subjectType() == CallSubject.INDEX_OPEN)).hasSize(2);
+      assertThat(call(first, CallSubject.INDEX_OPEN, "0001").actualRet()).isCloseTo(102.0 / 104.0 - 1, within(1e-12));
+
+      scoring.score(advice, 5, ScoreStage.PROVISIONAL).orElseThrow();
+      assertThat(indexCalls(adviceId)).isEqualTo(first);
+      scoring.score(advice, 5, ScoreStage.CONFIRMED).orElseThrow();
+      assertThat(indexCalls(adviceId)).isEqualTo(first.stream().map(r -> r.toBuilder().stage(ScoreStage.CONFIRMED).build()).toList());
+
+      assertThat(kpi.regimeSummary(AdviceVariant.LIVE, D.getFirst(), D.getLast()).calls()).as("INDEX 만 센다").isEqualTo(2);
+      assertThat(scoreJob.unscored(5)).isEmpty();
+    });
+  }
+
+  @Test
+  @DisplayName("통합: 채점이 저장한 INDEX_OPEN 행을 regimeSummary.openBasis 가 읽는다 — 시가 누락은 missing 으로 세고 INDEX 요약은 그대로다")
+  void indexOpenFlowsIntoOpenBasis() {
+    withIndexPrices(() -> {
+      jdbc.update("UPDATE tb_stock_index_daily SET open_price = 0 WHERE index_code = '1001' AND trade_date = ?", D.get(11));
+      long adviceId = insertAdvice(D.get(10), AdviceVariant.LIVE, List.of(1, 5), Map.of(5, PickDirection.LONG));
+      scoring.score(adviceWriter.findById(adviceId).orElseThrow(), 5, ScoreStage.PROVISIONAL).orElseThrow();
+
+      AdvisorKpiService.RegimeSummary summary = kpi.regimeSummary(AdviceVariant.LIVE, D.getFirst(), D.getLast());
+
+      // INDEX: 두 지수 모두 100 → 102 로 UP 적중, Brier (0.7 − 1)²
+      assertThat(summary.calls()).isEqualTo(2);
+      assertThat(summary.hitRate()).isCloseTo(1.0, within(1e-9));
+      assertThat(summary.meanBrier()).isCloseTo(0.09, within(1e-9));
+      // INDEX_OPEN: 0001 은 104 → 102 로 DOWN 이라 빗나감, Brier (0.7 − 0)². 1001 은 시가 0 이라 MISSING
+      assertThat(summary.openBasis().calls()).isEqualTo(1);
+      assertThat(summary.openBasis().missing()).isEqualTo(1);
+      assertThat(summary.openBasis().hitRate()).isCloseTo(0.0, within(1e-9));
+      assertThat(summary.openBasis().meanBrier()).isCloseTo(0.49, within(1e-9));
+      assertThat(summary.openBasis().brierSkill()).isCloseTo(1 - 0.49 / 0.25, within(1e-9));
+    });
+  }
+
+  /** 예측·pUp·밴드만 있고 실현값이 없는 MISSING 행인지 확인한다 */
+  private static void assertMissing(CallScoreRow row) {
+    assertThat(row.status()).isEqualTo(ScoreStatus.MISSING);
+    assertThat(row.predicted()).isEqualTo("UP");
+    assertThat(row.pUp()).isEqualTo(0.7);
+    assertThat(row.band()).isNotNull();
+    assertThat(row.exitValue()).isNull();
+    assertThat(row.actualRet()).isNull();
+    assertThat(row.actualDir()).isNull();
+    assertThat(row.hit()).isNull();
+    assertThat(row.brier()).isNull();
+  }
+
+  private static CallScoreRow call(List<CallScoreRow> rows, CallSubject subject, String code) {
+    return rows.stream().filter(r -> r.subjectType() == subject && r.subjectCode().equals(code)).findFirst().orElseThrow();
+  }
+
+  /** 저장된 지수 방향 콜(INDEX·INDEX_OPEN) */
+  private List<CallScoreRow> indexCalls(long adviceId) {
+    return scoreWriter.callScores(adviceId).stream()
+        .filter(r -> r.subjectType() == CallSubject.INDEX || r.subjectType() == CallSubject.INDEX_OPEN).toList();
+  }
+
+  /** D10 기준 KOSPI σ_1d × √h (채점 SQL 과 같은 표본) */
+  private double indexSigma(int h) {
+    return jdbc.queryForObject("SELECT STDDEV_SAMP(ret_1d) FROM (SELECT ret_1d FROM mv_stock_index_metric WHERE index_code = '0001' AND trade_date <= ? "
+        + "ORDER BY trade_date DESC LIMIT ?) s", Double.class, D.get(10), properties.getScoring().getSigmaLookbackDays()) * Math.sqrt(h);
+  }
+
+  /**
+   * 두 지수의 일봉을 갭이 있는 값으로 바꾸고 본문을 실행한 뒤 원복한다: D0~D10 종가는 100·100.5 교대(D10 = 100, σ &gt; 0), D11 시가 104·종가 103, D15 종가 102.
+   */
+  private void withIndexPrices(Runnable body) {
+    jdbc.execute("DROP TABLE IF EXISTS tmp_index_backup");
+    jdbc.execute("CREATE TABLE tmp_index_backup AS SELECT * FROM tb_stock_index_daily WHERE index_code IN ('0001', '1001')");
+    try {
+      for (int k = 0; k <= 10; k++) {
+        double close = k % 2 == 0 ? 100 : 100.5;
+        jdbc.update("UPDATE tb_stock_index_daily SET open_price = ?, close_price = ? WHERE index_code IN ('0001', '1001') AND trade_date = ?", close, close, D.get(k));
+      }
+      jdbc.update("UPDATE tb_stock_index_daily SET open_price = 104, close_price = 103 WHERE index_code IN ('0001', '1001') AND trade_date = ?", D.get(11));
+      jdbc.update("UPDATE tb_stock_index_daily SET close_price = 102 WHERE index_code IN ('0001', '1001') AND trade_date = ?", D.get(15));
+      AdvisorSyntheticData.refresh(jdbc);
+      body.run();
+    } finally {
+      jdbc.update("DELETE FROM tb_stock_index_daily WHERE index_code IN ('0001', '1001')");
+      jdbc.update("INSERT INTO tb_stock_index_daily SELECT * FROM tmp_index_backup");
+      jdbc.execute("DROP TABLE tmp_index_backup");
+      AdvisorSyntheticData.refresh(jdbc);
+    }
   }
 
   @Test

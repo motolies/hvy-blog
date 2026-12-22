@@ -1,6 +1,7 @@
 package kr.hvy.blog.modules.advisor.application.service;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -41,6 +42,13 @@ public class AdvicePromptBuilder {
   static final List<String> SECTOR_COLUMNS = List.of("code", "name", "cw5", "rising", "nearHigh", "frgn5", "members",
       "rs5", "rs20", "rs60", "mom", "consistent", "overheated");
   static final List<String> THEME_COLUMNS = List.of("code", "members", "rs5", "rs20", "rs60", "breadth", "strength", "leaders", "rsEq20", "rsEq60");
+  /** 인용 조회표(citeIndex)가 아는 market 객체 블록의 숫자 열. 객체 블록은 null 키가 JSON 에서 빠지므로, 이 목록으로 "열은 있는데 값이 null" 을 표시한다 */
+  static final List<String> CITE_INDEX_COLUMNS = List.of("close", "r1", "r5", "r20", "r60", "distMa20", "distMa60");
+  static final List<String> CITE_FLOW_COLUMNS = List.of("frgn1", "inst1", "indi1", "frgn5", "inst5", "indi5");
+  static final List<String> CITE_GLOBAL_COLUMNS = List.of("close", "r1", "r5", "r20", "r60");
+  static final List<String> CITE_LINK_COLUMNS = List.of("beta", "corr", "n");
+  static final List<String> CITE_TREND_COLUMNS = List.of("score", "days", "close", "ma20", "ma60", "ma120", "breadth", "base.episodes", "base.medianDays",
+      "base.fwd5.n", "base.fwd5.pUp", "base.fwd5.mean", "base.fwd20.n", "base.fwd20.pUp", "base.fwd20.mean");
 
   private final AdvisorProperties properties;
 
@@ -91,6 +99,94 @@ public class AdvicePromptBuilder {
             json.length() / 3, fitted == null ? List.of() : fitted.ids());
       }
       limit -= 5;
+    }
+  }
+
+  /**
+   * 실제 전송 JSON(payload.json())에서 시장·업종·테마 인용의 이름 → 값 조회표를 만든다. 가드가 종목 특징이 아닌 인용을 대조할 때 쓴다(AdviceGuard.Options.citeIndex).
+   * <p>
+   * 이름 규칙(코드·열 이름은 전송 JSON 그대로, 대소문자 구분):
+   * <ul>
+   *   <li>market.index.&lt;code&gt;.&lt;col&gt; (market.index.0001.r5), market.flow.&lt;mkt&gt;.&lt;col&gt; (market.flow.KOSPI.frgn5, 억원),
+   *       market.global.&lt;sym&gt;.&lt;col&gt;, market.link.&lt;kr&gt;.&lt;us&gt;.&lt;col&gt;, market.sigma5d.&lt;code&gt;</li>
+   *   <li>market.trend.&lt;code&gt;.&lt;col&gt; — 중첩 값은 점으로 잇는다(market.trend.0001.components.ma20, market.trend.0001.base.fwd5.pUp)</li>
+   *   <li>sectors.&lt;code&gt;.&lt;col&gt; (top·bottom 공통), theme.&lt;code&gt;.&lt;col&gt;</li>
+   * </ul>
+   * 값 규약: 숫자면 그 값, 불리언(sectors 의 consistent·overheated)은 1.0/0.0, 열은 입력에 있는데 값이 null 이면 {@code Double.NaN}, 문자·목록 값(라벨·leaders)과 입력에 없는 이름은 키 자체가 없다.
+   * 블록이 없으면 그 접두사의 키도 없다. 후보 행은 넣지 않는다(가드가 후보 특징과 따로 대조한다).
+   *
+   * @return 수정 불가 맵(전송 JSON 순서)
+   */
+  public Map<String, Double> citeIndex(PromptPayload payload) {
+    if (payload == null) {
+      return Map.of();
+    }
+    Map<String, Double> index = new LinkedHashMap<>();
+    Map<String, Object> root = AdvisorJson.readMap(payload.json());
+    if (root.get("market") instanceof Map<?, ?> market) {
+      citeRows(index, "market.index", market.get("index"), List.of("code"), CITE_INDEX_COLUMNS);
+      citeRows(index, "market.flow", market.get("flow"), List.of("mkt"), CITE_FLOW_COLUMNS);
+      citeRows(index, "market.global", market.get("global"), List.of("sym"), CITE_GLOBAL_COLUMNS);
+      citeRows(index, "market.link", market.get("link"), List.of("kr", "us"), CITE_LINK_COLUMNS);
+      citeValue(index, "market.sigma5d", market.get("sigma5d"));
+      citeRows(index, "market.trend", market.get("trend"), List.of("index"), CITE_TREND_COLUMNS);
+    }
+    if (root.get("sectors") instanceof Map<?, ?> sectors) {
+      citeTable(index, "sectors", sectors.get("columns"), sectors.get("top"));
+      citeTable(index, "sectors", sectors.get("columns"), sectors.get("bottom"));
+    }
+    if (root.get("theme") instanceof Map<?, ?> theme) {
+      citeTable(index, "theme", theme.get("columns"), theme.get("rows"));
+    }
+    return Collections.unmodifiableMap(index);
+  }
+
+  /**
+   * 객체 목록 블록(market.index 등)을 조회표에 넣는다. 행 이름은 keys 값을 점으로 이은 것이고, columns 중 JSON 에 없는 열은 null 이라 생략된 것이므로 NaN 으로 채운다.
+   */
+  private static void citeRows(Map<String, Double> index, String prefix, Object rows, List<String> keys, List<String> columns) {
+    if (!(rows instanceof List<?> list)) {
+      return;
+    }
+    for (Object item : list) {
+      if (!(item instanceof Map<?, ?> row) || keys.stream().anyMatch(k -> row.get(k) == null)) {
+        continue;
+      }
+      String name = prefix + "." + String.join(".", keys.stream().map(k -> String.valueOf(row.get(k))).toList());
+      citeValue(index, name, row);
+      columns.forEach(c -> index.putIfAbsent(name + "." + c, Double.NaN));
+    }
+  }
+
+  /**
+   * columns/rows 표(sectors·theme)를 조회표에 넣는다. 첫 열이 행 코드이고, 표의 null 은 위치 보존을 위해 JSON 에 남아 있어 그대로 NaN 이 된다.
+   */
+  private static void citeTable(Map<String, Double> index, String prefix, Object columns, Object rows) {
+    if (!(columns instanceof List<?> cols) || !(rows instanceof List<?> list)) {
+      return;
+    }
+    for (Object item : list) {
+      if (!(item instanceof List<?> row) || row.isEmpty() || row.getFirst() == null) {
+        continue;
+      }
+      for (int i = 1; i < Math.min(cols.size(), row.size()); i++) {
+        citeValue(index, prefix + "." + row.getFirst() + "." + cols.get(i), row.get(i));
+      }
+    }
+  }
+
+  /**
+   * 값 하나를 넣는다: 숫자는 그대로, 불리언은 1.0/0.0(후보 secCons 와 같은 표기), null 은 NaN, 객체는 점 경로로 재귀, 그 밖(문자열·목록)은 넣지 않는다.
+   */
+  private static void citeValue(Map<String, Double> index, String name, Object value) {
+    if (value == null) {
+      index.put(name, Double.NaN);
+    } else if (value instanceof Number n) {
+      index.put(name, n.doubleValue());
+    } else if (value instanceof Boolean flag) {
+      index.put(name, flag ? 1.0 : 0.0);
+    } else if (value instanceof Map<?, ?> nested) {
+      nested.forEach((k, v) -> citeValue(index, name + "." + k, v));
     }
   }
 

@@ -22,6 +22,9 @@ public final class AdviceSchemaFactory {
 
   public static final List<String> CONVICTIONS = List.of("0.55", "0.60", "0.65", "0.70", "0.75", "0.80", "0.85", "0.90");
 
+  /** advice-v12 섀도의 픽 확신도 허용값 — 확률 정의에 맞춰 0.45·0.50 을 더했다. 픽에만 쓰고 pUp·추세 전망 confidence 는 CONVICTIONS 그대로 */
+  public static final List<String> CONVICTIONS_V12 = List.of("0.45", "0.50", "0.55", "0.60", "0.65", "0.70", "0.75", "0.80", "0.85", "0.90");
+
   private AdviceSchemaFactory() {
   }
 
@@ -36,9 +39,17 @@ public final class AdviceSchemaFactory {
    * @param newsIds 그날 프롬프트에 실린 헤드라인 id (advice-v4). 비면 citedNews 는 자유 문자열 배열이 되고 가드가 전부 제거한다
    */
   public static Map<String, Object> schema(List<String> candidateTickers, List<String> sectorCodes, List<String> newsIds) {
+    return schema(candidateTickers, sectorCodes, newsIds, CONVICTIONS);
+  }
+
+  /**
+   * @param pickConvictions 픽 conviction enum 의 허용값(advice-v12 는 CONVICTIONS_V12). regime.pUp·trendOutlook.confidence 는 항상 CONVICTIONS
+   */
+  public static Map<String, Object> schema(List<String> candidateTickers, List<String> sectorCodes, List<String> newsIds,
+      List<String> pickConvictions) {
     Map<String, Object> pick = object(Map.of(
         "ticker", enumOf(candidateTickers),
-        "conviction", enumOf(CONVICTIONS),
+        "conviction", enumOf(pickConvictions),
         "thesis", string(),
         "risk", string(),
         "citedFeatures", array(object(Map.of("name", string(), "value", number()))),
@@ -84,7 +95,14 @@ public final class AdviceSchemaFactory {
   }
 
   public static String schemaJson(List<String> candidateTickers, List<String> sectorCodes, List<String> newsIds) {
-    return AdvisorJson.write(schema(candidateTickers, sectorCodes, newsIds));
+    return schemaJson(candidateTickers, sectorCodes, newsIds, CONVICTIONS);
+  }
+
+  /**
+   * 픽 확신도 허용값을 지정한 스키마 JSON 문자열 (프롬프트 버전별 격자).
+   */
+  public static String schemaJson(List<String> candidateTickers, List<String> sectorCodes, List<String> newsIds, List<String> pickConvictions) {
+    return AdvisorJson.write(schema(candidateTickers, sectorCodes, newsIds, pickConvictions));
   }
 
   static Map<String, Object> object(Map<String, Object> properties) {

@@ -37,6 +37,11 @@ public class PromptResources {
    * r20/r60 + market.link(β·상관) 입력. v2 는 dataAsOf·window·dataQuality·market.trend 입력, trendOutlook 출력. 옛 파일은 비교용으로 남긴다.
    */
   public static final String ADVICE_VERSION = "advice-v11";
+  /**
+   * advice-v12 (2026-12-22): 선정 순서(반대 근거 우선 → 동일 업종·테마 비교 → 상쇄 근거 부족 시 제외 → 관망), 확신도의 확률 정의, 픽 확신도 허용값을 0.45 부터로 확장.
+   * LLM_V12 섀도 전용이다 — 발행본(LIVE)·ADHOC·재현성 측정은 advice-v11 을 쓴다.
+   */
+  public static final String ADVICE_V12_VERSION = "advice-v12";
   /** lesson-v2 (2026-09-13): condition 에 trend 키 */
   public static final String LESSON_VERSION = "lesson-v2";
   /**
@@ -81,6 +86,8 @@ public class PromptResources {
 
   private final String adviceSystem;
   private final String adviceSha256;
+  private final String adviceV12System;
+  private final String adviceV12Sha256;
   private final String lessonSystem;
   private final String lessonSha256;
   private final String chatSystem;
@@ -99,6 +106,8 @@ public class PromptResources {
   public PromptResources() {
     this.adviceSystem = load(BASE + "advice-system-v11.md");
     this.adviceSha256 = sha256(adviceSystem);
+    this.adviceV12System = load(BASE + "advice-system-v12.md");
+    this.adviceV12Sha256 = sha256(adviceV12System);
     this.lessonSystem = load(BASE + "lesson-system-v2.md");
     this.lessonSha256 = sha256(lessonSystem);
     this.chatSystem = load(BASE + "chat-system-v2.md");
@@ -121,6 +130,25 @@ public class PromptResources {
 
   public String adviceSha256() {
     return adviceSha256;
+  }
+
+  /** v12 섀도(LLM_V12) 시스템 프롬프트 (advice-v12) */
+  public String adviceV12System() {
+    return adviceV12System;
+  }
+
+  public String adviceV12Sha256() {
+    return adviceV12Sha256;
+  }
+
+  /** advice-v11 섀도(LLM_NOMEM·LLM_NONEWS·LLM_AA)의 호출 묶음 — 발행본과 같은 프롬프트·기존 확신도 격자 */
+  public ShadowSpec v11Spec() {
+    return new ShadowSpec(adviceSystem, ADVICE_VERSION, adviceSha256, AdviceSchemaFactory.CONVICTIONS);
+  }
+
+  /** advice-v12 섀도(LLM_V12)의 호출 묶음 — 픽 확신도만 0.45 부터의 확장 격자 */
+  public ShadowSpec v12Spec() {
+    return new ShadowSpec(adviceV12System, ADVICE_V12_VERSION, adviceV12Sha256, AdviceSchemaFactory.CONVICTIONS_V12);
   }
 
   public String lessonSystem() {

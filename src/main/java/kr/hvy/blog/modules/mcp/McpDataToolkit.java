@@ -9,6 +9,7 @@ import kr.hvy.blog.modules.advisor.application.AdvisorProperties;
 import kr.hvy.blog.modules.advisor.domain.code.AdviceKind;
 import kr.hvy.blog.modules.advisor.domain.code.MetricColumn;
 import kr.hvy.blog.modules.advisor.domain.code.ScreenOp;
+import kr.hvy.blog.modules.advisor.application.service.AdvisorKpiService;
 import kr.hvy.blog.modules.advisor.application.service.RegimeIcService;
 import kr.hvy.blog.modules.advisor.application.service.SignalWeightMath;
 import kr.hvy.blog.modules.advisor.repository.jdbc.*;
@@ -30,7 +31,7 @@ public class McpDataToolkit {
   private final PickNoteRepository notes;
   private final SignalIcWriter ic;
   private final AdvisorProperties properties;
-  private final kr.hvy.blog.modules.advisor.application.service.AdvisorKpiService kpi;
+  private final AdvisorKpiService kpi;
   private final WeightSetRepository weightSets;
   private final StockLookupReader lookup;
   private final RegimeIcService regimeIc;
@@ -135,25 +136,29 @@ public class McpDataToolkit {
       @ToolParam(required = false) Integer limit, @ToolParam(required = false) String cursor) {
     return reader.series(false, type, code, from, to, source, limit, cursor);
   }
-  @Tool(description = "저장된 advice 목록. kind 기본 DAILY, variant 기본 LIVE(그 밖 QUANT_TOPN·QUANT_TOPN_BROAD·LLM_NOMEM·LLM_NONEWS·LLM_TOOLS). 기간 기본 최근 90일. "
+  @Tool(description = "저장된 advice 목록. kind 기본 DAILY, variant 기본 LIVE(그 밖 QUANT_TOPN·QUANT_TOPN_BROAD·LLM_NOMEM·LLM_NONEWS·LLM_TOOLS·LLM_AA·LLM_V12). 기간 기본 최근 90일. "
       + "limit 기본 50 최대 250, 날짜·고유키 순 페이지. "
       + "기본 summary=true 는 헤더 컬럼만(+pick_count, 0=관망)이고 summary=false 는 32컬럼 전체(trend/outlook/regime/guard/diff JSON 포함, 1건 ≈10KB). 상세는 adviceDetail. "
       + "LLM_TOOLS(2026-12-21~, 도구 제외 판단 섀도)의 픽은 남긴 후보 전부이고 뺀 후보는 diff_json.drop 이다. "
-      + "LIVE guard_json.evidence 는 근거 비율(기록 전용), guard_json.incomplete 가 있으면 빈 판단이라 관망으로 바꾼 날이다(2026-12-21~).")
+      + "LLM_AA(2026-12-22~)는 LIVE 와 같은 입력·프롬프트(advice-v11)의 재실행, LLM_V12(2026-12-22~)는 같은 입력에 advice-v12 프롬프트이며 비교 실험이 켜진 기간에만 있다. "
+      + "LIVE guard_json.evidence 는 근거 비율(기록 전용), guard_json.incomplete 가 있으면 빈 판단이라 관망으로 바꾼 날이다(2026-12-21~). "
+      + "guard_json.cited 는 인용 판정 건수(2026-12-22~, 기록 전용)이며 LIVE 의 unknown·ambiguous 는 위조율이 아니다.")
   public Map<String, Object> listAdvices(@ToolParam(required = false) String from, @ToolParam(required = false) String to,
       @ToolParam(required = false) String kind, @ToolParam(required = false) String variant,
       @ToolParam(required = false) Integer limit, @ToolParam(required = false) String cursor,
       @ToolParam(required = false, description = "기본 true(헤더만). false 면 전체 컬럼") Boolean summary) {
     return reader.advices(from, to, kind, variant, limit, cursor, summary == null || summary);
   }
-  @Tool(description = "advice ID 상세: 후보·픽·근거·점검·채점·노트. 0픽은 관망, 빈 채점은 아직 미채점. 프롬프트 원문은 제공하지 않는다.")
+  @Tool(description = "advice ID 상세: 후보·픽·근거·점검·채점·노트. 0픽은 관망, 빈 채점은 아직 미채점. 프롬프트 원문은 제공하지 않는다. "
+      + "callScores 의 INDEX 는 기준일 종가→청산일 종가, INDEX_OPEN(2026-12-22~)은 진입일 시가→청산일 종가다 — 같은 예측을 두 구간으로 채점한 것이라 합산·중복 집계하지 않는다(기존 적중률·Brier 는 INDEX 기준).")
   public McpAdviceDetail adviceDetail(long adviceId) {
     var header = advices.findById(adviceId).orElseThrow(() -> new NoSuchElementException("판단이 없습니다"));
     return new McpAdviceDetail(McpAdviceHeader.from(header), advices.candidates(adviceId), advices.picks(adviceId), scores.candidateScores(adviceId),
         scores.callScores(adviceId), intraday.findByAdvice(adviceId), morning.findByAdvice(adviceId).orElse(null), notes.findByAdvice(adviceId));
   }
   @Tool(description = "advice ID의 채점. horizon 생략 시 그 판단 종류의 설정 호라이즌. 비어 있으면 미채점. "
-      + "candidateScores 의 benchEqRet·excessEqRet 는 KOSPI200 구성 종목 중앙값(동일가중 벤치) 대비로 2026-12-21~ 채점분만 있고 그 전 행은 null 이다.")
+      + "candidateScores 의 benchEqRet·excessEqRet 는 KOSPI200 구성 종목 중앙값(동일가중 벤치) 대비로 2026-12-21~ 채점분만 있고 그 전 행은 null 이다. "
+      + "callScores 의 INDEX 는 기준일 종가→청산일 종가, INDEX_OPEN(2026-12-22~)은 진입일 시가→청산일 종가다 — 같은 예측을 두 구간으로 채점한 것이라 합산·중복 집계하지 않는다(기존 적중률·Brier 는 INDEX 기준).")
   public Map<String, Object> adviceScores(long adviceId, @ToolParam(required = false) Integer horizon) {
     var header = advices.findById(adviceId).orElseThrow(() -> new NoSuchElementException("판단이 없습니다"));
     int h = horizon == null ? properties.horizonOf(header.adviceKind()).orElseThrow(() -> new IllegalArgumentException("설정에 없는 호라이즌")) : requireHorizon(horizon);
@@ -231,8 +236,21 @@ public class McpDataToolkit {
       + "그 sources 의 날짜가 멈췄거나 null 이어도 장애가 아니다.")
   public Map<String, Object> dataFreshness() { return reader.freshness(); }
 
-  @Tool(description = "판단 성과·표본 수·보정표·최근 픽. 기본 최근 90일, DAILY, 해당 종류의 설정 호라이즌. 미채점·판단 없음은 정상 빈 결과.")
-  public kr.hvy.blog.modules.advisor.application.dto.ScoreSummaryResponse advicePerformance(
+  /**
+   * advicePerformance 응답: 기존 성과 요약(ScoreSummaryResponse 와 같은 필드)에 변형 간 날짜 대응 비교(pairs)와 정량 상위 k 대조(quantSameK)를 더한 모양.
+   */
+  public record AdvicePerformance(java.time.LocalDate from, java.time.LocalDate to, int horizonDays,
+                                  List<AdvisorKpiService.VariantSummary> variants, AdvisorKpiService.RegimeSummary regime,
+                                  List<AdvisorKpiService.CalibrationRow> calibration, List<AdvisorKpiService.RecentPick> recent, String note, AdviceKind kind,
+                                  List<Map<String, Object>> pairs, List<Map<String, Object>> quantSameK) {
+  }
+
+  @Tool(description = "판단 성과·표본 수·보정표·최근 픽. 기본 최근 90일, DAILY, 해당 종류의 설정 호라이즌. 미채점·판단 없음은 정상 빈 결과. "
+      + "pairs 는 같은 기준일끼리 짝지은 변형 차이(a-b, 비용 차감)다: LLM_AA-LIVE 가 같은 프롬프트 재실행의 잡음 기준선이고 LLM_V12-LLM_AA 가 문구 효과라, 문구 효과는 잡음 기준선과 견줘 읽는다. "
+      + "표본은 픽 수가 아니라 짝지은 날 수(n)다. selection 은 양쪽 모두 픽이 있는 날, overall 은 관망일을 현금(−지수 수익률)으로 포함한 차이. "
+      + "seDiff·t 는 보유 구간 겹침을 무시하므로 ciLow~ciHigh(블록 부트스트랩 95%, 표본 부족이면 없음)로 판단한다. "
+      + "quantSameK 는 변형 − 같은 수의 정량 상위 후보. regime.openBasis 는 같은 방향 콜을 진입일 시가 기준으로 채점한 값(missing = 시가 누락 등으로 채점하지 못한 콜).")
+  public AdvicePerformance advicePerformance(
       @ToolParam(required = false) String from, @ToolParam(required = false) String to,
       @ToolParam(required = false) String kind, @ToolParam(required = false) Integer horizon) {
     var end = McpReadService.end(to);
@@ -241,11 +259,12 @@ public class McpDataToolkit {
         : kr.hvy.blog.modules.advisor.domain.code.AdviceKind.valueOf(kind);
     int h = horizon == null ? properties.horizonOf(selected).orElseThrow(() -> new IllegalArgumentException("설정에 없는 판단 종류"))
         : requireHorizon(horizon);
-    return new kr.hvy.blog.modules.advisor.application.dto.ScoreSummaryResponse(start, end, h,
+    return new AdvicePerformance(start, end, h,
         kpi.variantSummaries(start, end, selected, h),
         kpi.regimeSummary(kr.hvy.blog.modules.advisor.domain.code.AdviceVariant.LIVE, start, end, selected, h),
         kpi.calibration(start, end, selected, h), kpi.recentPicks(start, end, 20, selected, h),
-        "수익률은 비율. 표본 수·미채점·데이터 품질을 확인하세요. " + kpi.verdictLabel(selected), selected);
+        "수익률은 비율. 표본 수·미채점·데이터 품질을 확인하세요. " + kpi.verdictLabel(selected), selected,
+        kpi.pairBlock(start, end, selected, h), kpi.quantSameKBlock(start, end, selected, h));
   }
 
   @Tool(description = "같은 기준일 MORNING과 DAILY 성과 대응 비교. 기본 최근 90일, 표본 수·평균차·표준오차 제공.")

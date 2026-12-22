@@ -22,8 +22,8 @@ public class GdeltProperties {
   /** DOC 2.0 엔드포인트 */
   private String baseUrl = "https://api.gdeltproject.org/api/v2/doc/doc";
 
-  /** 연결 타임아웃(초) */
-  private int connectTimeoutSeconds = 10;
+  /** 연결 타임아웃(초). GDELT 는 TLS 핸드셰이크만 약 10초 걸려(2026-12-22 실측) 10초로는 연결 단계에서 끊긴다 */
+  private int connectTimeoutSeconds = 30;
 
   /** 응답 타임아웃(초) */
   private int timeoutSeconds = 40;

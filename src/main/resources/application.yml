@@ -277,6 +277,7 @@ macro:
 # 서버가 요청 간격 5초 미만이면 429 를 내므로 호출 간격 6초·429 백오프가 필수. 원 건수는 특징에 쓰지 않는다(소스 커버리지 성장이 추세를 만든다).
 gdelt:
   base-url: https://api.gdeltproject.org/api/v2/doc/doc
+  connect-timeout-seconds: 30 # TLS 핸드셰이크만 약 10초(2026-12-22 실측)
   timeout-seconds: 40
   max-records: 60             # artlist 테마당 헤드라인 상한
   timeline-days: 30           # 증분 1회가 다시 받는 시계열 일수(LIVE 행은 덮어쓰지 않으므로 무해)

@@ -1,16 +1,29 @@
 package kr.hvy.blog.modules.stock.client.gdelt;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntUnaryOperator;
+import kr.hvy.blog.modules.stock.client.GdeltProperties;
 import kr.hvy.blog.modules.stock.client.KisJson;
 import kr.hvy.blog.modules.stock.client.gdelt.dto.GdeltArticleListResponse;
 import kr.hvy.blog.modules.stock.client.gdelt.dto.GdeltTimelineResponse;
 import kr.hvy.blog.modules.stock.domain.model.EventTimelinePoint;
 import kr.hvy.blog.modules.stock.domain.model.FeedArticle;
+import kr.hvy.common.infrastructure.client.config.RestClientConfigurer;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.web.client.HttpStatusCodeException;
+import org.springframework.web.client.RestClient;
 
 /**
  * GDELT DOC 2.0 응답 파싱 (2026-09-20 실측 tone 응답 형식 + 문서 형식의 volraw·artlist). 알 수 없는 필드(query_details·url_mobile 등)는 무시된다.
@@ -123,5 +136,91 @@ class GdeltDocAdapterTest {
             java.time.Instant.parse("2026-12-18T00:00:00Z"), java.time.Instant.parse("2026-12-19T00:00:00Z"), 10))
         .isInstanceOf(org.springframework.web.client.ResourceAccessException.class);
     server.verify();
+  }
+
+  private static final Instant FROM = Instant.parse("2026-12-18T00:00:00Z");
+  private static final Instant UNTIL = Instant.parse("2026-12-19T00:00:00Z");
+
+  @Test
+  @DisplayName("운영 구성 클라이언트: 429 뒤 200 이면 백오프 재시도로 정상 결과를 받는다")
+  void tooManyRequestsIsRetriedWithOperationalClient() throws IOException {
+    AtomicInteger hits = new AtomicInteger();
+    HttpServer server = startServer(hits, hit -> hit == 1 ? 429 : 200);
+    try {
+      var fetch = operationalAdapter(stubProperties(server)).fetchArticles(THEME, FROM, UNTIL, 10);
+
+      assertThat(fetch.rows()).isEmpty();
+      assertThat(hits).hasValue(2);
+    } finally {
+      server.stop(0);
+    }
+  }
+
+  @Test
+  @DisplayName("운영 구성 클라이언트: 429 가 계속되면 maxRetries 만큼 재시도한 뒤 상태 예외를 던진다")
+  void persistentTooManyRequestsThrowsWithOperationalClient() throws IOException {
+    AtomicInteger hits = new AtomicInteger();
+    HttpServer server = startServer(hits, hit -> 429);
+    try {
+      GdeltProperties properties = stubProperties(server);
+
+      assertThatThrownBy(() -> operationalAdapter(properties).fetchArticles(THEME, FROM, UNTIL, 10))
+          .isInstanceOfSatisfying(HttpStatusCodeException.class, e -> {
+            assertThat(e.getStatusCode().value()).isEqualTo(429);
+            assertThat(e.getResponseBodyAsString()).contains("one every 5 seconds");
+          });
+      assertThat(hits).hasValue(properties.getMaxRetries() + 1);
+    } finally {
+      server.stop(0);
+    }
+  }
+
+  /**
+   * 127.0.0.1 임의 포트의 GDELT 스텁. 몇 번째 호출인지(1부터)로 응답 상태를 정한다. 200 은 빈 기사 목록, 그 외는 GDELT 의 제한 안내 문구를 준다.
+   */
+  private static HttpServer startServer(AtomicInteger hits, IntUnaryOperator statusByHit) throws IOException {
+    HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0);
+    server.createContext("/doc", exchange -> {
+      int status = statusByHit.applyAsInt(hits.incrementAndGet());
+      String text = status == 200 ? "{\"articles\":[]}" : "Please limit requests to one every 5 seconds";
+      byte[] body = text.getBytes(StandardCharsets.UTF_8);
+      exchange.getResponseHeaders().set("Content-Type", status == 200 ? "application/json" : "text/plain");
+      exchange.sendResponseHeaders(status, body.length);
+      try (OutputStream out = exchange.getResponseBody()) {
+        out.write(body);
+      }
+    });
+    server.start();
+    return server;
+  }
+
+  /**
+   * 스텁 서버를 가리키고 스로틀·백오프 대기가 없는 설정.
+   */
+  private static GdeltProperties stubProperties(HttpServer server) {
+    GdeltProperties properties = new GdeltProperties();
+    properties.setBaseUrl("http://127.0.0.1:" + server.getAddress().getPort() + "/doc");
+    properties.setMinIntervalMs(0L);
+    properties.setRetryBackoffMs(0L);
+    return properties;
+  }
+
+  /**
+   * 운영과 같은 구성의 클라이언트를 쓰는 어댑터. GdeltDocManualTest 도 함께 쓴다.
+   */
+  static GdeltDocAdapter operationalAdapter(GdeltProperties properties) {
+    RestClient client = new OperationalRestClients().gdelt(properties.getConnectTimeoutSeconds(), properties.getTimeoutSeconds());
+    return new GdeltDocAdapter(client, properties);
+  }
+
+  /**
+   * 운영 gdeltRestClient 빈과 같은 공통 헬퍼로 클라이언트를 만든다(자동 재시도 꺼짐, 예외를 던지지 않는 기본 상태 처리기 포함).
+   * MockRestServiceServer 는 이 기본 처리기를 거치지 않아 429 백오프 결함을 잡지 못했다.
+   */
+  private static class OperationalRestClients extends RestClientConfigurer {
+
+    RestClient gdelt(int connectTimeout, int readTimeout) {
+      return restClient(connectTimeout, readTimeout, null, 64 * 1024);
+    }
   }
 }

@@ -1,7 +1,9 @@
 package kr.hvy.blog.modules.stock.client.gdelt;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -24,7 +26,12 @@ import kr.hvy.blog.modules.stock.domain.model.SourceFetch;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpStatusCode;
+import org.springframework.http.MediaType;
+import org.springframework.http.client.ClientHttpResponse;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.HttpStatusCodeException;
 import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
@@ -33,6 +40,7 @@ import tools.jackson.core.JacksonException;
 /**
  * GDELT DOC 2.0 API 어댑터. 호출 사이 최소 간격(기본 6초)을 강제하고 429 는 백오프 뒤 재시도한다 — 2026-09-20 실측에서 연속 호출은 즉시
  * "limit requests to one every 5 seconds" 429 를 받았다. 200 인데 JSON 이 아닌 본문·응답 타임아웃은 1회만 다시 시도한다(2026-12).
+ * 공통 RestClient 헬퍼의 기본 상태 처리기는 로그만 찍고 예외를 던지지 않으므로 요청별 onStatus 로 직접 예외로 바꾼다(2026-12-22).
  * 쿼리는 미리 퍼센트 인코딩해 {@link URI} 로 넘긴다(RestClient 가 다시 인코딩하지 않게).
  * 한 스레드(스케줄러)만 부르므로 스로틀은 단순 모니터로 충분하다.
  */
@@ -153,7 +161,11 @@ public class GdeltDocAdapter implements EventFeedPort {
     while (true) {
       awaitSlot();
       try {
-        return restClient.get().uri(URI.create(url)).header("User-Agent", properties.getUserAgent()).retrieve().body(String.class);
+        return restClient.get().uri(URI.create(url)).header("User-Agent", properties.getUserAgent()).retrieve()
+            .onStatus(HttpStatusCode::isError, (request, response) -> {
+              throw toStatusException(response);
+            })
+            .body(String.class);
       } catch (HttpStatusCodeException e) {
         if (e.getStatusCode().value() == HttpStatus.TOO_MANY_REQUESTS.value() && attempt < properties.getMaxRetries()) {
           attempt++;
@@ -164,6 +176,24 @@ public class GdeltDocAdapter implements EventFeedPort {
         throw e;
       }
     }
+  }
+
+  /**
+   * 오류 응답(4xx·5xx) → 상태 예외. 본문은 진단용이라 읽지 못하면 빈 값으로 둔다.
+   */
+  private static HttpStatusCodeException toStatusException(ClientHttpResponse response) throws IOException {
+    HttpStatusCode status = response.getStatusCode();
+    MediaType contentType = response.getHeaders().getContentType();
+    Charset charset = contentType == null ? null : contentType.getCharset();
+    byte[] body;
+    try {
+      body = response.getBody().readAllBytes();
+    } catch (IOException e) {
+      body = new byte[0];
+    }
+    return status.is4xxClientError()
+        ? HttpClientErrorException.create(status, response.getStatusText(), response.getHeaders(), body, charset)
+        : HttpServerErrorException.create(status, response.getStatusText(), response.getHeaders(), body, charset);
   }
 
   /**
